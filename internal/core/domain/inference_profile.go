@@ -13,9 +13,10 @@ type InferenceProfile interface {
 	// circuit breakers and user experience.
 	GetTimeout() time.Duration
 
-	// LM Studio chokes on concurrent requests (it's single-threaded),
-	// but cloud providers can handle hundreds. We need to respect these limits
-	// to avoid overwhelming local instances.
+	// Documents how many concurrent requests a platform copes with (LM Studio
+	// runs 4 in parallel by default since 0.4, vLLM handles hundreds). This is profile
+	// metadata only: nothing on the request path enforces it yet, so the
+	// backend's own concurrency settings are what limit parallelism today.
 	GetMaxConcurrentRequests() int
 
 	// Some platforms have quirks - like requiring specific headers or
@@ -39,6 +40,7 @@ type InferenceProfile interface {
 
 	// Resource Requirements
 	GetResourceRequirements(modelName string, registry ModelRegistry) ResourceRequirements
+	// Metadata only, like GetMaxConcurrentRequests: not enforced.
 	GetOptimalConcurrency(modelName string) int
 
 	// Routing Hints
@@ -54,6 +56,8 @@ type ModelCapabilities struct {
 	ChatCompletion      bool
 	TextGeneration      bool
 	Embeddings          bool
+	Rerank              bool
+	Classification      bool
 	VisionUnderstanding bool
 	CodeGeneration      bool
 	FunctionCalling     bool
@@ -67,11 +71,11 @@ type ModelCapabilities struct {
 // nothing local. This prevents us from routing big models
 // to tiny servers.
 type ResourceRequirements struct {
-	MinMemoryGB         float64
-	RecommendedMemoryGB float64
-	RequiresGPU         bool
-	MinGPUMemoryGB      float64
-	EstimatedLoadTimeMS int64
+	MinMemoryGB         float64 `yaml:"min_memory_gb"`
+	RecommendedMemoryGB float64 `yaml:"recommended_memory_gb"`
+	RequiresGPU         bool    `yaml:"requires_gpu"`
+	MinGPUMemoryGB      float64 `yaml:"min_gpu_memory_gb"`
+	EstimatedLoadTimeMS int64   `yaml:"estimated_load_time_ms"`
 }
 
 // RoutingStrategy guides how we select endpoints.

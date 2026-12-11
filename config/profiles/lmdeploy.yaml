@@ -13,6 +13,27 @@ routing:
 # API compatibility
 api:
   openai_compatible: true
+
+  # LMDeploy v0.13.0+ serves the Anthropic Messages API natively (/v1/messages and
+  # /v1/messages/count_tokens, serve/anthropic/endpoints), so requests bypass
+  # translation. Older releases answer 404 on /v1/messages. The server insists on an
+  # anthropic-version header, which Anthropic clients send and Olla forwards untouched.
+  #
+  # v0.13.0 to v0.17.x reject the Anthropic tools and tool_choice fields with a
+  # NotImplementedError (serve/anthropic/adapter.py); v0.18.0 accepts them. Claude Code
+  # always sends tools, so no_tool_use makes those requests translate instead. It is
+  # a limitation rather than a min_version bump because min_version is not enforced
+  # at runtime. The cost is that tool requests to 0.18+ also translate; drop the
+  # limitation in a local copy of this profile if every LMDeploy in the fleet is 0.18+.
+  # min_version is documentation only; Olla does not check the backend's version.
+  anthropic_support:
+    enabled: true
+    messages_path: /v1/messages
+    token_count: true
+    min_version: "0.13.0"
+    limitations:
+      - no_tool_use
+
   paths:
     # Health and system endpoints
     - /health              # 0: health check (HTTP 200, empty body)
@@ -33,6 +54,10 @@ api:
 
     # Sleep state probe (LMDeploy-specific, used for auto-detection)
     - /is_sleeping         # 7: sleep state probe
+    # Anthropic paths need LMDeploy 0.13.0+, /v1/responses 0.14.0+; older releases 404.
+    - /v1/messages # 8: Anthropic Messages API
+    - /v1/messages/count_tokens # 9: Anthropic token count
+    - /v1/responses # 10: OpenAI Responses API (create_responses_router)
 
   model_discovery_path: /v1/models
   health_check_path: /health
@@ -105,32 +130,32 @@ models:
 # Resource management
 resources:
   model_sizes:
-    - patterns: ["*70b*", "*72b*"]
+    - patterns: ["70b", "72b"]
       min_memory_gb: 140
       recommended_memory_gb: 160
       min_gpu_memory_gb: 140
       estimated_load_time_ms: 60000
-    - patterns: ["*34b*", "*33b*", "*30b*"]
+    - patterns: ["34b", "33b", "30b"]
       min_memory_gb: 70
       recommended_memory_gb: 80
       min_gpu_memory_gb: 70
       estimated_load_time_ms: 45000
-    - patterns: ["*13b*", "*14b*"]
+    - patterns: ["13b", "14b"]
       min_memory_gb: 30
       recommended_memory_gb: 40
       min_gpu_memory_gb: 30
       estimated_load_time_ms: 30000
-    - patterns: ["*7b*", "*8b*"]
+    - patterns: ["7b", "8b"]
       min_memory_gb: 16
       recommended_memory_gb: 24
       min_gpu_memory_gb: 16
       estimated_load_time_ms: 20000
-    - patterns: ["*3b*"]
+    - patterns: ["3b"]
       min_memory_gb: 8
       recommended_memory_gb: 12
       min_gpu_memory_gb: 8
       estimated_load_time_ms: 15000
-    - patterns: ["*1b*", "*1.1b*", "*1.5b*"]
+    - patterns: ["1b", "1.1b", "1.5b"]
       min_memory_gb: 4
       recommended_memory_gb: 8
       min_gpu_memory_gb: 4

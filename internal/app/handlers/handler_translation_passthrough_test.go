@@ -40,13 +40,13 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 		receivedBody = body
 
 		// Return Anthropic format response
-		response := map[string]interface{}{
+		response := map[string]any{
 			"id":      "msg_01XFDUDYJgAACzvnptvVoYEL",
 			"type":    "message",
 			"role":    "assistant",
-			"content": []map[string]interface{}{{"type": "text", "text": "Hello! How can I help you?"}},
+			"content": []map[string]any{{"type": "text", "text": "Hello! How can I help you?"}},
 			"model":   "claude-3-5-sonnet-20241022",
-			"usage": map[string]interface{}{
+			"usage": map[string]any{
 				"input_tokens":  10,
 				"output_tokens": 20,
 			},
@@ -94,7 +94,7 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 		writeErrorFunc: func(w http.ResponseWriter, err error, statusCode int) {
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(statusCode)
-			json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		},
 	}
 
@@ -115,9 +115,12 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 			}
 			defer resp.Body.Close()
 
-			// Copy headers
+			// Copy headers. Kept as a loop so w.Header() keeps its call count
+			// of one per entry (AC-3); go fix and the linter accept the call
+			// inside the loop.
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 
@@ -146,10 +149,10 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 	handler := app.translationHandler(trans)
 
 	// Create Anthropic request
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -169,7 +172,7 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 	assert.Equal(t, "passthrough", rec.Header().Get("X-Olla-Mode"), "Should have passthrough mode header")
 
 	// Verify request was passed through unchanged
-	var receivedReq map[string]interface{}
+	var receivedReq map[string]any
 	err := json.Unmarshal(receivedBody, &receivedReq)
 	require.NoError(t, err)
 	assert.Equal(t, "claude-3-5-sonnet-20241022", receivedReq["model"])
@@ -179,7 +182,7 @@ func TestTranslationHandler_PassthroughNonStreaming(t *testing.T) {
 	assert.Equal(t, "/v1/messages", receivedPath)
 
 	// Verify response
-	var response map[string]interface{}
+	var response map[string]any
 	err = json.Unmarshal(rec.Body.Bytes(), &response)
 	require.NoError(t, err)
 	assert.Equal(t, "message", response["type"])
@@ -283,7 +286,8 @@ data: {"type":"message_stop"}
 			defer resp.Body.Close()
 
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 
@@ -310,11 +314,11 @@ data: {"type":"message_stop"}
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
 		"stream":     true,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -357,7 +361,7 @@ func TestTranslationHandler_PassthroughWithMultipleEndpoints(t *testing.T) {
 	// Setup multiple mock backends
 	backend1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		backendsCalled["backend1"] = true
-		response := map[string]interface{}{"id": "msg_01", "type": "message", "role": "assistant"}
+		response := map[string]any{"id": "msg_01", "type": "message", "role": "assistant"}
 		w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 		w.Header().Set(constants.HeaderXOllaEndpoint, "vllm-1")
 		w.WriteHeader(http.StatusOK)
@@ -367,7 +371,7 @@ func TestTranslationHandler_PassthroughWithMultipleEndpoints(t *testing.T) {
 
 	backend2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		backendsCalled["backend2"] = true
-		response := map[string]interface{}{"id": "msg_02", "type": "message", "role": "assistant"}
+		response := map[string]any{"id": "msg_02", "type": "message", "role": "assistant"}
 		w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 		w.Header().Set(constants.HeaderXOllaEndpoint, "vllm-2")
 		w.WriteHeader(http.StatusOK)
@@ -426,7 +430,8 @@ func TestTranslationHandler_PassthroughWithMultipleEndpoints(t *testing.T) {
 			defer resp.Body.Close()
 
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 			_, err = io.Copy(w, resp.Body)
@@ -452,10 +457,10 @@ func TestTranslationHandler_PassthroughWithMultipleEndpoints(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -506,7 +511,7 @@ func TestTranslationHandler_PassthroughUsed_MixedEndpoints(t *testing.T) {
 			passthroughEndpointsReceived = eps
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
-			return json.NewEncoder(w).Encode(map[string]interface{}{"id": "msg_123", "type": "message"})
+			return json.NewEncoder(w).Encode(map[string]any{"id": "msg_123", "type": "message"})
 		},
 	}
 
@@ -528,10 +533,10 @@ func TestTranslationHandler_PassthroughUsed_MixedEndpoints(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -573,10 +578,10 @@ func TestTranslationHandler_FallbackToTranslation_PassthroughDisabled(t *testing
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			translationUsed = true
 			return &translator.TransformedRequest{
-				OpenAIRequest: map[string]interface{}{
+				OpenAIRequest: map[string]any{
 					"model": "claude-3-5-sonnet-20241022",
-					"messages": []interface{}{
-						map[string]interface{}{"role": "user", "content": "test"},
+					"messages": []any{
+						map[string]any{"role": "user", "content": "test"},
 					},
 				},
 				ModelName:   "claude-3-5-sonnet-20241022",
@@ -588,10 +593,10 @@ func TestTranslationHandler_FallbackToTranslation_PassthroughDisabled(t *testing
 
 	proxyService := &mockProxyService{
 		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
-			response := map[string]interface{}{
+			response := map[string]any{
 				"id":      "chatcmpl-123",
 				"object":  "chat.completion",
-				"choices": []interface{}{},
+				"choices": []any{},
 			}
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
@@ -617,10 +622,10 @@ func TestTranslationHandler_FallbackToTranslation_PassthroughDisabled(t *testing
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -657,10 +662,10 @@ func TestTranslationHandler_FallbackToTranslation_NoAnthropicSupport(t *testing.
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			translationUsed = true
 			return &translator.TransformedRequest{
-				OpenAIRequest: map[string]interface{}{
+				OpenAIRequest: map[string]any{
 					"model": "claude-3-5-sonnet-20241022",
-					"messages": []interface{}{
-						map[string]interface{}{"role": "user", "content": "test"},
+					"messages": []any{
+						map[string]any{"role": "user", "content": "test"},
 					},
 				},
 				ModelName:   "claude-3-5-sonnet-20241022",
@@ -672,10 +677,10 @@ func TestTranslationHandler_FallbackToTranslation_NoAnthropicSupport(t *testing.
 
 	proxyService := &mockProxyService{
 		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
-			response := map[string]interface{}{
+			response := map[string]any{
 				"id":      "chatcmpl-123",
 				"object":  "chat.completion",
-				"choices": []interface{}{},
+				"choices": []any{},
 			}
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
@@ -701,10 +706,10 @@ func TestTranslationHandler_FallbackToTranslation_NoAnthropicSupport(t *testing.
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -727,9 +732,9 @@ func TestTranslationHandler_PassthroughErrorPreservation(t *testing.T) {
 		w.Header().Set(constants.HeaderXOllaEndpoint, "test-backend")
 		w.WriteHeader(http.StatusBadRequest)
 
-		errorResp := map[string]interface{}{
+		errorResp := map[string]any{
 			"type": "error",
-			"error": map[string]interface{}{
+			"error": map[string]any{
 				"type":    "invalid_request_error",
 				"message": "Invalid model specified",
 			},
@@ -780,7 +785,8 @@ func TestTranslationHandler_PassthroughErrorPreservation(t *testing.T) {
 			defer resp.Body.Close()
 
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 			_, err = io.Copy(w, resp.Body)
@@ -806,10 +812,10 @@ func TestTranslationHandler_PassthroughErrorPreservation(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "invalid-model",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -823,12 +829,12 @@ func TestTranslationHandler_PassthroughErrorPreservation(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Equal(t, "passthrough", rec.Header().Get("X-Olla-Mode"))
 
-	var errorResp map[string]interface{}
+	var errorResp map[string]any
 	err := json.Unmarshal(rec.Body.Bytes(), &errorResp)
 	require.NoError(t, err)
 	assert.Equal(t, "error", errorResp["type"])
 
-	errorObj := errorResp["error"].(map[string]interface{})
+	errorObj := errorResp["error"].(map[string]any)
 	assert.Equal(t, "invalid_request_error", errorObj["type"])
 	assert.Contains(t, errorObj["message"], "Invalid model")
 }
@@ -844,7 +850,7 @@ func TestTranslationHandler_ExistingTranslationTestsStillPass(t *testing.T) {
 		writeErrorFunc: func(w http.ResponseWriter, err error, statusCode int) {
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(statusCode)
-			json.NewEncoder(w).Encode(map[string]interface{}{
+			json.NewEncoder(w).Encode(map[string]any{
 				"error": err.Error(),
 			})
 		},
@@ -863,10 +869,10 @@ func TestTranslationHandler_ExistingTranslationTestsStillPass(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	reqBody := map[string]interface{}{
+	reqBody := map[string]any{
 		"model": "test-model",
-		"messages": []interface{}{
-			map[string]interface{}{
+		"messages": []any{
+			map[string]any{
 				"role":    "user",
 				"content": "Hello",
 			},
@@ -905,7 +911,7 @@ func (m *mockPassthroughProfileLookup) GetAnthropicSupport(endpointType string) 
 type mockPassthroughTranslator struct {
 	name                   string
 	transformRequestFunc   func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error)
-	transformResponseFunc  func(ctx context.Context, openaiResp interface{}, original *http.Request) (interface{}, error)
+	transformResponseFunc  func(ctx context.Context, openaiResp any, original *http.Request) (any, error)
 	transformStreamingFunc func(ctx context.Context, openaiStream io.Reader, w http.ResponseWriter, original *http.Request) error
 	writeErrorFunc         func(w http.ResponseWriter, err error, statusCode int)
 	implementsErrorWriter  bool
@@ -923,7 +929,7 @@ func (m *mockPassthroughTranslator) TransformRequest(ctx context.Context, r *htt
 	}
 	// Default implementation
 	body, _ := io.ReadAll(r.Body)
-	var req map[string]interface{}
+	var req map[string]any
 	json.Unmarshal(body, &req)
 
 	modelName := ""
@@ -937,20 +943,20 @@ func (m *mockPassthroughTranslator) TransformRequest(ctx context.Context, r *htt
 	}
 
 	return &translator.TransformedRequest{
-		OpenAIRequest: map[string]interface{}{
+		OpenAIRequest: map[string]any{
 			"model":    modelName,
-			"messages": []interface{}{},
+			"messages": []any{},
 		},
 		ModelName:   modelName,
 		IsStreaming: isStreaming,
 	}, nil
 }
 
-func (m *mockPassthroughTranslator) TransformResponse(ctx context.Context, openaiResp interface{}, original *http.Request) (interface{}, error) {
+func (m *mockPassthroughTranslator) TransformResponse(ctx context.Context, openaiResp any, original *http.Request) (any, error) {
 	if m.transformResponseFunc != nil {
 		return m.transformResponseFunc(ctx, openaiResp, original)
 	}
-	return map[string]interface{}{
+	return map[string]any{
 		"id":      "mock-response-id",
 		"content": "mock response",
 	}, nil
@@ -996,7 +1002,7 @@ func (m *mockPassthroughTranslator) CanPassthrough(endpoints []*domain.Endpoint,
 
 // PreparePassthrough implements PassthroughCapable
 func (m *mockPassthroughTranslator) PreparePassthrough(bodyBytes []byte, r *http.Request, profileLookup translator.ProfileLookup) (*translator.PassthroughRequest, error) {
-	var req map[string]interface{}
+	var req map[string]any
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
 	}
@@ -1085,7 +1091,8 @@ func (m *mockStatsCollectorWithCapture) GetEndpointStats() map[string]ports.Endp
 func (m *mockStatsCollectorWithCapture) GetSecurityStats() ports.SecurityStats {
 	return ports.SecurityStats{}
 }
-func (m *mockStatsCollectorWithCapture) GetConnectionStats() map[string]int64 { return nil }
+func (m *mockStatsCollectorWithCapture) GetConnectionStats() map[string]int64     { return nil }
+func (m *mockStatsCollectorWithCapture) GetConnectionCount(endpoint string) int64 { return 0 }
 
 func (m *mockStatsCollectorWithCapture) getRecordedEvents() []ports.TranslatorRequestEvent {
 	m.mu.Lock()
@@ -1101,11 +1108,11 @@ func TestTranslationHandler_MetricsRecordedForPassthrough(t *testing.T) {
 	mockBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Add small delay to ensure measurable latency
 		time.Sleep(1 * time.Millisecond)
-		response := map[string]interface{}{
+		response := map[string]any{
 			"id":      "msg_01XFDUDYJgAACzvnptvVoYEL",
 			"type":    "message",
 			"role":    "assistant",
-			"content": []map[string]interface{}{{"type": "text", "text": "Hello"}},
+			"content": []map[string]any{{"type": "text", "text": "Hello"}},
 			"model":   "claude-3-5-sonnet-20241022",
 		}
 		w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
@@ -1154,7 +1161,8 @@ func TestTranslationHandler_MetricsRecordedForPassthrough(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 			io.Copy(w, resp.Body)
@@ -1180,10 +1188,10 @@ func TestTranslationHandler_MetricsRecordedForPassthrough(t *testing.T) {
 	handler := app.translationHandler(trans)
 
 	// Send non-streaming request
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -1231,10 +1239,10 @@ func TestTranslationHandler_MetricsRecordedForTranslation(t *testing.T) {
 		profileLookup:      profileLookup,
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			return &translator.TransformedRequest{
-				OpenAIRequest: map[string]interface{}{
+				OpenAIRequest: map[string]any{
 					"model": "claude-3-5-sonnet-20241022",
-					"messages": []interface{}{
-						map[string]interface{}{"role": "user", "content": "test"},
+					"messages": []any{
+						map[string]any{"role": "user", "content": "test"},
 					},
 				},
 				ModelName:   "claude-3-5-sonnet-20241022",
@@ -1242,8 +1250,8 @@ func TestTranslationHandler_MetricsRecordedForTranslation(t *testing.T) {
 				TargetPath:  "/v1/chat/completions",
 			}, nil
 		},
-		transformResponseFunc: func(ctx context.Context, openaiResp interface{}, original *http.Request) (interface{}, error) {
-			return map[string]interface{}{
+		transformResponseFunc: func(ctx context.Context, openaiResp any, original *http.Request) (any, error) {
+			return map[string]any{
 				"id":   "msg_123",
 				"type": "message",
 			}, nil
@@ -1253,10 +1261,10 @@ func TestTranslationHandler_MetricsRecordedForTranslation(t *testing.T) {
 
 	proxyService := &mockProxyService{
 		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
-			response := map[string]interface{}{
+			response := map[string]any{
 				"id":      "chatcmpl-123",
 				"object":  "chat.completion",
-				"choices": []interface{}{},
+				"choices": []any{},
 			}
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
@@ -1280,10 +1288,10 @@ func TestTranslationHandler_MetricsRecordedForTranslation(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -1336,24 +1344,24 @@ func TestTranslationHandler_MetricsRecordedForPassthrough_MixedEndpoints(t *test
 		profileLookup:      profileLookup,
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			return &translator.TransformedRequest{
-				OpenAIRequest: map[string]interface{}{
+				OpenAIRequest: map[string]any{
 					"model":    "claude-3-5-sonnet-20241022",
-					"messages": []interface{}{map[string]interface{}{"role": "user", "content": "test"}},
+					"messages": []any{map[string]any{"role": "user", "content": "test"}},
 				},
 				ModelName:   "claude-3-5-sonnet-20241022",
 				IsStreaming: false,
 				TargetPath:  "/v1/chat/completions",
 			}, nil
 		},
-		transformResponseFunc: func(ctx context.Context, openaiResp interface{}, original *http.Request) (interface{}, error) {
-			return map[string]interface{}{"id": "msg_123", "type": "message"}, nil
+		transformResponseFunc: func(ctx context.Context, openaiResp any, original *http.Request) (any, error) {
+			return map[string]any{"id": "msg_123", "type": "message"}, nil
 		},
 		implementsErrorWriter: true,
 	}
 
 	proxyService := &mockProxyService{
 		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
-			response := map[string]interface{}{"id": "chatcmpl-123", "object": "chat.completion", "choices": []interface{}{}}
+			response := map[string]any{"id": "chatcmpl-123", "object": "chat.completion", "choices": []any{}}
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
 			return json.NewEncoder(w).Encode(response)
@@ -1376,10 +1384,10 @@ func TestTranslationHandler_MetricsRecordedForPassthrough_MixedEndpoints(t *test
 
 	handler := app.translationHandler(trans)
 
-	anthropicReq := map[string]interface{}{
+	anthropicReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages": []map[string]interface{}{
+		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
 	}
@@ -1410,7 +1418,7 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 		time.Sleep(1 * time.Millisecond)
 		// Check if request is streaming based on request body
 		body, _ := io.ReadAll(r.Body)
-		var req map[string]interface{}
+		var req map[string]any
 		json.Unmarshal(body, &req)
 
 		if stream, ok := req["stream"].(bool); ok && stream {
@@ -1421,7 +1429,7 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 			fmt.Fprint(w, "event: message_stop\ndata: {\\\"type\\\":\\\"message_stop\\\"}\n\n")
 		} else {
 			// Return JSON response
-			response := map[string]interface{}{"id": "msg_123", "type": "message"}
+			response := map[string]any{"id": "msg_123", "type": "message"}
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
 			json.NewEncoder(w).Encode(response)
@@ -1453,7 +1461,7 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 		implementsErrorWriter: true,
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			body, _ := io.ReadAll(r.Body)
-			var req map[string]interface{}
+			var req map[string]any
 			json.Unmarshal(body, &req)
 
 			modelName := "claude-3-5-sonnet-20241022"
@@ -1487,7 +1495,8 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 			}
 			defer resp.Body.Close()
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 			io.Copy(w, resp.Body)
@@ -1513,11 +1522,11 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 	handler := app.translationHandler(trans)
 
 	// Test 1: Non-streaming request
-	nonStreamingReq := map[string]interface{}{
+	nonStreamingReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
 		"stream":     false,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "Hello"}},
+		"messages":   []map[string]any{{"role": "user", "content": "Hello"}},
 	}
 	reqBody, _ := json.Marshal(nonStreamingReq)
 	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
@@ -1527,11 +1536,11 @@ func TestTranslationHandler_MetricsRecordedForStreamingVsNonStreaming(t *testing
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	// Test 2: Streaming request
-	streamingReq := map[string]interface{}{
+	streamingReq := map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
 		"stream":     true,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "Hello"}},
+		"messages":   []map[string]any{{"role": "user", "content": "Hello"}},
 	}
 	reqBody2, _ := json.Marshal(streamingReq)
 	req2 := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody2))
@@ -1556,7 +1565,7 @@ func TestTranslationHandler_MetricsRecordedForSuccessVsError(t *testing.T) {
 	successBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Add small delay to ensure measurable latency
 		time.Sleep(1 * time.Millisecond)
-		response := map[string]interface{}{"id": "msg_123", "type": "message"}
+		response := map[string]any{"id": "msg_123", "type": "message"}
 		w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(response)
@@ -1564,9 +1573,9 @@ func TestTranslationHandler_MetricsRecordedForSuccessVsError(t *testing.T) {
 	defer successBackend.Close()
 
 	errorBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		errorResp := map[string]interface{}{
+		errorResp := map[string]any{
 			"type": "error",
-			"error": map[string]interface{}{
+			"error": map[string]any{
 				"type":    "invalid_request_error",
 				"message": "Test error",
 			},
@@ -1613,7 +1622,8 @@ func TestTranslationHandler_MetricsRecordedForSuccessVsError(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			for k, v := range resp.Header {
-				w.Header()[k] = v
+				dst := w.Header()
+				dst[k] = v
 			}
 			w.WriteHeader(resp.StatusCode)
 			io.Copy(w, resp.Body)
@@ -1635,10 +1645,10 @@ func TestTranslationHandler_MetricsRecordedForSuccessVsError(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	reqBody, _ := json.Marshal(map[string]interface{}{
+	reqBody, _ := json.Marshal(map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "Hello"}},
+		"messages":   []map[string]any{{"role": "user", "content": "Hello"}},
 	})
 
 	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
@@ -1666,10 +1676,10 @@ func TestTranslationHandler_MetricsRecordedForSuccessVsError(t *testing.T) {
 
 	handler2 := app2.translationHandler(trans)
 
-	reqBody2, _ := json.Marshal(map[string]interface{}{
+	reqBody2, _ := json.Marshal(map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "Hello"}},
+		"messages":   []map[string]any{{"role": "user", "content": "Hello"}},
 	})
 
 	req2 := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody2))
@@ -1723,7 +1733,7 @@ func TestTranslatorMode_SetOnPassthroughPath(t *testing.T) {
 			// before this point.
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
-			return json.NewEncoder(w).Encode(map[string]interface{}{"type": "message"})
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message"})
 		},
 	}
 
@@ -1745,10 +1755,10 @@ func TestTranslatorMode_SetOnPassthroughPath(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	reqBody, _ := json.Marshal(map[string]interface{}{
+	reqBody, _ := json.Marshal(map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "hi"}},
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
 	})
 
 	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
@@ -1784,17 +1794,17 @@ func TestTranslatorMode_SetOnTranslationPath(t *testing.T) {
 		profileLookup:      profileLookup,
 		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
 			return &translator.TransformedRequest{
-				OpenAIRequest: map[string]interface{}{
+				OpenAIRequest: map[string]any{
 					"model":    "claude-3-5-sonnet-20241022",
-					"messages": []interface{}{map[string]interface{}{"role": "user", "content": "test"}},
+					"messages": []any{map[string]any{"role": "user", "content": "test"}},
 				},
 				ModelName:   "claude-3-5-sonnet-20241022",
 				IsStreaming: false,
 				TargetPath:  "/v1/chat/completions",
 			}, nil
 		},
-		transformResponseFunc: func(ctx context.Context, openaiResp interface{}, original *http.Request) (interface{}, error) {
-			return map[string]interface{}{"id": "msg_translated", "type": "message"}, nil
+		transformResponseFunc: func(ctx context.Context, openaiResp any, original *http.Request) (any, error) {
+			return map[string]any{"id": "msg_translated", "type": "message"}, nil
 		},
 		implementsErrorWriter: true,
 	}
@@ -1803,8 +1813,8 @@ func TestTranslatorMode_SetOnTranslationPath(t *testing.T) {
 		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
 			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
 			w.WriteHeader(http.StatusOK)
-			return json.NewEncoder(w).Encode(map[string]interface{}{
-				"id": "chatcmpl-123", "object": "chat.completion", "choices": []interface{}{},
+			return json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-123", "object": "chat.completion", "choices": []any{},
 			})
 		},
 	}
@@ -1823,10 +1833,10 @@ func TestTranslatorMode_SetOnTranslationPath(t *testing.T) {
 
 	handler := app.translationHandler(trans)
 
-	reqBody, _ := json.Marshal(map[string]interface{}{
+	reqBody, _ := json.Marshal(map[string]any{
 		"model":      "claude-3-5-sonnet-20241022",
 		"max_tokens": 1024,
-		"messages":   []map[string]interface{}{{"role": "user", "content": "hi"}},
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
 	})
 
 	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
@@ -1840,4 +1850,594 @@ func TestTranslatorMode_SetOnTranslationPath(t *testing.T) {
 	// confirming it took the translation route (not passthrough).
 	assert.Empty(t, rec.Header().Get(constants.HeaderXOllaMode),
 		"X-Olla-Mode header must not be set on the translation path")
+}
+
+// TestPassthrough_ProfileMessagesPathOverride verifies that the handler uses the
+// backend profile's configured messages_path rather than the translator's default.
+// Docker Model Runner exposes /anthropic/v1/messages, not /v1/messages, so without
+// the override the proxy would hit a 404 on DMR.
+func TestPassthrough_ProfileMessagesPathOverride(t *testing.T) {
+	t.Parallel()
+
+	var capturedPath string
+
+	endpoints := []*domain.Endpoint{
+		{
+			Name:      "dmr-backend",
+			Type:      "docker-model-runner",
+			Status:    domain.StatusHealthy,
+			URLString: "http://localhost:12434",
+		},
+	}
+
+	// DMR has a non-standard Anthropic path.
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"docker-model-runner": {Enabled: true, MessagesPath: "/anthropic/v1/messages"},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			capturedPath = r.URL.Path
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_dmr"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":      "ai/llama3.2",
+		"max_tokens": 512,
+		"messages":   []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
+	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, string(constants.TranslatorModePassthrough), rec.Header().Get(constants.HeaderXOllaMode))
+	// The path forwarded to the proxy must use DMR's native path, not the default /v1/messages.
+	assert.Equal(t, "/anthropic/v1/messages", capturedPath,
+		"proxy must use the backend's configured messages_path, not the translator default")
+}
+
+// TestPassthrough_MixedMessagesPathsFiltersToCompatibleSubset verifies that when
+// capable backends disagree on their native Anthropic path, the handler restricts
+// the proxy endpoint list to the path-compatible subset rather than passing all
+// endpoints with a neutral path (which would cause 404s on mismatched backends).
+//
+// Fleet: DMR on /anthropic/v1/messages (1 endpoint) + vLLM on /v1/messages (1 endpoint).
+// The translator's default path is /v1/messages, so on a size tie the /v1/messages
+// group wins. The proxy receives only the vllm endpoint with path /v1/messages.
+func TestPassthrough_MixedMessagesPathsFiltersToCompatibleSubset(t *testing.T) {
+	t.Parallel()
+
+	var capturedEndpoints []*domain.Endpoint
+	var capturedPath string
+
+	endpoints := []*domain.Endpoint{
+		{
+			Name:      "dmr-backend",
+			Type:      "docker-model-runner",
+			Status:    domain.StatusHealthy,
+			URLString: "http://localhost:12434",
+		},
+		{
+			Name:      "vllm-backend",
+			Type:      "vllm",
+			Status:    domain.StatusHealthy,
+			URLString: "http://localhost:8000",
+		},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"docker-model-runner": {Enabled: true, MessagesPath: "/anthropic/v1/messages"},
+			"vllm":                {Enabled: true, MessagesPath: "/v1/messages"},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			capturedEndpoints = eps
+			capturedPath = r.URL.Path
+
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.Header().Set(constants.HeaderXOllaEndpoint, eps[0].Name)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_vllm"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":      "claude-3-5-sonnet-20241022",
+		"max_tokens": 512,
+		"messages":   []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
+	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, string(constants.TranslatorModePassthrough), rec.Header().Get(constants.HeaderXOllaMode))
+	// On a tie the resolver prefers the subset whose path matches the translator
+	// default (/v1/messages), which is the vllm group.
+	require.Len(t, capturedEndpoints, 1,
+		"proxy must receive only the path-compatible subset, not the full mixed fleet")
+	assert.Equal(t, "vllm-backend", capturedEndpoints[0].Name,
+		"vllm endpoint (path=/v1/messages, matches translator default) must be selected")
+	assert.Equal(t, "/v1/messages", capturedPath,
+		"request path must match the selected subset's native messages path")
+}
+
+// TestPassthrough_MixedFleet_TwoVllmOneDmr_PicksVllmSubset verifies that when the
+// majority of capable backends share a path, that larger subset wins regardless of
+// the tie-break rule, and the DMR endpoint is excluded.
+func TestPassthrough_MixedFleet_TwoVllmOneDmr_PicksVllmSubset(t *testing.T) {
+	t.Parallel()
+
+	var capturedEndpoints []*domain.Endpoint
+	var capturedPath string
+
+	endpoints := []*domain.Endpoint{
+		{Name: "vllm-1", Type: "vllm", Status: domain.StatusHealthy, URLString: "http://localhost:8001"},
+		{Name: "vllm-2", Type: "vllm", Status: domain.StatusHealthy, URLString: "http://localhost:8002"},
+		{Name: "dmr-1", Type: "docker-model-runner", Status: domain.StatusHealthy, URLString: "http://localhost:12434"},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"vllm":                {Enabled: true, MessagesPath: "/v1/messages"},
+			"docker-model-runner": {Enabled: true, MessagesPath: "/anthropic/v1/messages"},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			capturedEndpoints = eps
+			capturedPath = r.URL.Path
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_1"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":    "claude-3-5-sonnet-20241022",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
+	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, string(constants.TranslatorModePassthrough), rec.Header().Get(constants.HeaderXOllaMode))
+	// The vllm group has 2 endpoints vs DMR's 1 — larger subset wins.
+	require.Len(t, capturedEndpoints, 2,
+		"both vllm endpoints must be passed; DMR must be excluded")
+	for _, ep := range capturedEndpoints {
+		assert.Equal(t, "vllm", ep.Type, "all passed endpoints must be vllm")
+	}
+	assert.Equal(t, "/v1/messages", capturedPath,
+		"path must be the vllm native path, not the DMR path")
+}
+
+// TestPassthrough_UniformDmrFleet_AllEndpointsPassed verifies that a uniform
+// DMR-only fleet (all on /anthropic/v1/messages) passes all endpoints through
+// without filtering and uses the DMR-specific path.
+func TestPassthrough_UniformDmrFleet_AllEndpointsPassed(t *testing.T) {
+	t.Parallel()
+
+	var capturedEndpoints []*domain.Endpoint
+	var capturedPath string
+
+	endpoints := []*domain.Endpoint{
+		{Name: "dmr-1", Type: "docker-model-runner", Status: domain.StatusHealthy, URLString: "http://localhost:12434"},
+		{Name: "dmr-2", Type: "docker-model-runner", Status: domain.StatusHealthy, URLString: "http://localhost:12435"},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"docker-model-runner": {Enabled: true, MessagesPath: "/anthropic/v1/messages"},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			capturedEndpoints = eps
+			capturedPath = r.URL.Path
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_dmr"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":    "ai/llama3.2",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
+	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, string(constants.TranslatorModePassthrough), rec.Header().Get(constants.HeaderXOllaMode))
+	// Uniform fleet: no filtering — both DMR endpoints must be passed.
+	require.Len(t, capturedEndpoints, 2,
+		"uniform DMR fleet must pass all endpoints without filtering")
+	assert.Equal(t, "/anthropic/v1/messages", capturedPath,
+		"path must be the DMR native path for a uniform DMR fleet")
+}
+
+// TestPassthrough_LimitationFiltering_NoToolUse verifies that an endpoint declaring
+// no_tool_use is excluded from the passthrough subset when the request contains tools,
+// but included when the request has no tools.
+func TestPassthrough_LimitationFiltering_NoToolUse(t *testing.T) {
+	t.Parallel()
+
+	endpoints := []*domain.Endpoint{
+		{Name: "limited-backend", Type: "limited", Status: domain.StatusHealthy},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"limited": {
+				Enabled:      true,
+				MessagesPath: "/v1/messages",
+				Limitations:  []string{domain.AnthropicLimitationNoToolUse},
+			},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+		transformRequestFunc: func(ctx context.Context, r *http.Request) (*translator.TransformedRequest, error) {
+			return &translator.TransformedRequest{
+				OpenAIRequest: map[string]any{"model": "claude-3-5-sonnet-20241022", "messages": []any{}},
+				ModelName:     "claude-3-5-sonnet-20241022",
+				IsStreaming:   false,
+				TargetPath:    "/v1/chat/completions",
+			}, nil
+		},
+		transformResponseFunc: func(ctx context.Context, openaiResp any, original *http.Request) (any, error) {
+			return map[string]any{"type": "message", "id": "msg_translated"}, nil
+		},
+		implementsErrorWriter: true,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_proxy"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	// Request WITH tools — endpoint must be excluded, falls back to translation.
+	reqWithTools, _ := json.Marshal(map[string]any{
+		"model":    "claude-3-5-sonnet-20241022",
+		"messages": []map[string]any{{"role": "user", "content": "use a tool"}},
+		"tools": []map[string]any{
+			{"name": "get_weather", "description": "Get weather", "input_schema": map[string]any{"type": "object"}},
+		},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqWithTools))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("X-Olla-Mode"),
+		"endpoint with no_tool_use must be excluded when request uses tools — falls back to translation")
+
+	// Request WITHOUT tools — endpoint must be included, passthrough used.
+	reqWithoutTools, _ := json.Marshal(map[string]any{
+		"model":    "claude-3-5-sonnet-20241022",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req2 := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqWithoutTools))
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	assert.Equal(t, "passthrough", rec2.Header().Get("X-Olla-Mode"),
+		"endpoint with no_tool_use must be included when request has no tools")
+}
+
+// TestPassthrough_LimitationFiltering_TokenCounting verifies that token-counting
+// limitations (token_counting_404, no_token_counting) never affect messages passthrough.
+func TestPassthrough_LimitationFiltering_TokenCounting(t *testing.T) {
+	t.Parallel()
+
+	var proxyCalled bool
+
+	endpoints := []*domain.Endpoint{
+		{Name: "tc-limited", Type: "tc_backend", Status: domain.StatusHealthy},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"tc_backend": {
+				Enabled:      true,
+				MessagesPath: "/v1/messages",
+				// Token-counting limitations must never affect messages passthrough.
+				Limitations: []string{"token_counting_404", "no_token_counting"},
+			},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			proxyCalled = true
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_tc"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":    "claude-3-5-sonnet-20241022",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqBody))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.True(t, proxyCalled, "proxy must be called — token-counting limitations must not exclude the endpoint")
+	assert.Equal(t, "passthrough", rec.Header().Get("X-Olla-Mode"),
+		"token-counting limitations must never block messages passthrough")
+}
+
+// TestPassthrough_LimitationFiltering_MixedFleet verifies that in a mixed fleet one
+// endpoint is excluded by a feature limitation while the other passes through.
+// vllm declares no_tool_use; llamacpp has no limitations. A tool-use request must
+// route only to llamacpp via passthrough.
+func TestPassthrough_LimitationFiltering_MixedFleet(t *testing.T) {
+	t.Parallel()
+
+	var capturedEndpoints []*domain.Endpoint
+
+	endpoints := []*domain.Endpoint{
+		{Name: "vllm-1", Type: "vllm", Status: domain.StatusHealthy},
+		{Name: "llamacpp-1", Type: "llamacpp", Status: domain.StatusHealthy},
+	}
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"vllm": {
+				Enabled:      true,
+				MessagesPath: "/v1/messages",
+				Limitations:  []string{domain.AnthropicLimitationNoToolUse},
+			},
+			"llamacpp": {
+				Enabled:      true,
+				MessagesPath: "/v1/messages",
+				// No limitations — supports tool use.
+			},
+		},
+	}
+
+	trans := &mockPassthroughTranslator{
+		name:               "anthropic",
+		passthroughEnabled: true,
+		profileLookup:      profileLookup,
+	}
+
+	proxyService := &mockProxyService{
+		proxyFunc: func(ctx context.Context, w http.ResponseWriter, r *http.Request, eps []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
+			capturedEndpoints = eps
+			w.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			return json.NewEncoder(w).Encode(map[string]any{"type": "message", "id": "msg_mixed"})
+		},
+	}
+
+	app := &Application{
+		logger:           &mockStyledLogger{},
+		proxyService:     proxyService,
+		statsCollector:   &mockStatsCollector{},
+		repository:       &mockEndpointRepository{getEndpointsFunc: func() []*domain.Endpoint { return endpoints }},
+		inspectorChain:   inspector.NewChain(&mockStyledLogger{}),
+		profileFactory:   &mockProfileFactory{},
+		profileLookup:    profileLookup,
+		discoveryService: &mockDiscoveryServiceWithEndpoints{endpoints: endpoints},
+		Config:           &config.Config{},
+	}
+
+	handler := app.translationHandler(trans)
+
+	reqWithTools, _ := json.Marshal(map[string]any{
+		"model":    "claude-3-5-sonnet-20241022",
+		"messages": []map[string]any{{"role": "user", "content": "use a tool"}},
+		"tools": []map[string]any{
+			{"name": "search", "description": "Search", "input_schema": map[string]any{"type": "object"}},
+		},
+	})
+
+	req := httptest.NewRequest("POST", "/olla/anthropic/v1/messages", bytes.NewReader(reqWithTools))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "passthrough", rec.Header().Get("X-Olla-Mode"),
+		"llamacpp (no limitations) must accept the tool-use request via passthrough")
+	require.Len(t, capturedEndpoints, 1, "only llamacpp must be in the passthrough subset")
+	assert.Equal(t, "llamacpp-1", capturedEndpoints[0].Name,
+		"vllm (no_tool_use) must be excluded; llamacpp must handle the request")
+}
+
+// TestResolvePassthroughTargetPath_TieBreakDeterminism ensures that when two equal-sized
+// non-default path groups exist, the function always resolves to the path whose first
+// endpoint appears earliest in the input slice — never the other group, regardless of
+// Go's randomised map iteration order.
+func TestResolvePassthroughTargetPath_TieBreakDeterminism(t *testing.T) {
+	t.Parallel()
+
+	// Two backend types with distinct native Anthropic paths, neither matching defaultPath.
+	// Each group has exactly one endpoint so the sizes are equal — a pure tie.
+	// The endpoint for "alpha" appears before "beta" in the slice, so "alpha" must always win.
+	const defaultPath = "/v1/messages"
+	const alphaPath = "/alpha/v1/messages"
+	const betaPath = "/beta/v1/messages"
+
+	profileLookup := &mockPassthroughProfileLookup{
+		configs: map[string]*domain.AnthropicSupportConfig{
+			"alpha": {Enabled: true, MessagesPath: alphaPath},
+			"beta":  {Enabled: true, MessagesPath: betaPath},
+		},
+	}
+
+	endpoints := []*domain.Endpoint{
+		{Name: "alpha-1", Type: "alpha", Status: domain.StatusHealthy},
+		{Name: "beta-1", Type: "beta", Status: domain.StatusHealthy},
+	}
+
+	app := &Application{
+		profileLookup: profileLookup,
+	}
+
+	// Run enough iterations to expose any map-order flapping.
+	const iterations = 20
+	for i := range iterations {
+		resolvedPath, filteredEndpoints := app.resolvePassthroughTargetPath(endpoints, defaultPath)
+		if resolvedPath != alphaPath {
+			t.Errorf("iteration %d: expected %q (first-seen path), got %q", i, alphaPath, resolvedPath)
+		}
+		// The filtered set must contain only the alpha endpoint.
+		if len(filteredEndpoints) != 1 || filteredEndpoints[0].Name != "alpha-1" {
+			t.Errorf("iteration %d: expected [alpha-1], got %v", i, filteredEndpoints)
+		}
+	}
 }

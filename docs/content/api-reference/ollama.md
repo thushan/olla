@@ -10,14 +10,17 @@ Proxy endpoints for Ollama instances. All Ollama API endpoints are available thr
 | POST | `/olla/ollama/api/generate` | Generate completion |
 | POST | `/olla/ollama/api/chat` | Chat completion |
 | POST | `/olla/ollama/api/embeddings` | Generate embeddings |
+| POST | `/olla/ollama/api/embed` | Generate embeddings (newer form of `/api/embeddings`; a name without a tag, such as `nomic-embed-text`, resolves to `nomic-embed-text:latest`) |
 | GET | `/olla/ollama/api/tags` | List local models |
-| POST | `/olla/ollama/api/show` | Show model information |
-| POST | `/olla/ollama/api/pull` | Pull a model |
-| POST | `/olla/ollama/api/push` | Push a model |
-| POST | `/olla/ollama/api/copy` | Copy a model |
-| DELETE | `/olla/ollama/api/delete` | Delete a model |
-| POST | `/olla/ollama/api/create` | Create a model |
-| GET | `/olla/ollama/api/ps` | List running models |
+| POST | `/olla/ollama/api/show` | _Not supported in multi-instance proxy_ (returns 501) |
+| POST | `/olla/ollama/api/pull` | _Not supported in multi-instance proxy_ (returns 501) |
+| POST | `/olla/ollama/api/push` | _Not supported in multi-instance proxy_ (returns 501) |
+| POST | `/olla/ollama/api/copy` | _Not supported in multi-instance proxy_ (returns 501) |
+| DELETE | `/olla/ollama/api/delete` | _Not supported in multi-instance proxy_ (returns 501) |
+| POST | `/olla/ollama/api/create` | _Not supported in multi-instance proxy_ (returns 501) |
+| POST | `/olla/ollama/api/blobs/{digest}` | _Not supported in multi-instance proxy_ (returns 501) |
+| GET | `/olla/ollama/api/ps` | Models currently loaded, merged across every healthy Ollama endpoint (see [below](#get-ollaollamaapips)) |
+| GET | `/olla/ollama/api/version` | Ollama version (forwarded to one instance) |
 
 ## OpenAI-Compatible Endpoints
 
@@ -282,52 +285,45 @@ curl -X GET http://localhost:40114/olla/ollama/api/tags
 
 ## POST /olla/ollama/api/show
 
-Get detailed information about a specific model.
+> :warning: **Not supported.** Olla returns HTTP 501. Aggregating model details across multiple Ollama instances is non-trivial because modelfiles, parameter values, and revisions can diverge between backends. To inspect a specific model, call the underlying Ollama instance directly.
 
-### Request
+## GET /olla/ollama/api/ps
 
-```bash
-curl -X POST http://localhost:40114/olla/ollama/api/show \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "llama3.2:latest"
-  }'
-```
+Lists the models currently loaded across all healthy Ollama endpoints (what `ollama ps` calls).
+Olla asks each endpoint's `/api/ps` at request time and merges the `models` arrays, because
+loaded state lives on the instance and is not tracked by Olla.
 
-### Response
+- Entries are kept per endpoint, not de-duplicated: a model resident on two hosts appears twice,
+  since it occupies memory on both.
+- Each entry gains an `olla_endpoint` field with the endpoint's name. Other fields are untouched.
+- Each endpoint is queried with its own configured headers and credentials, and those are never
+  sent to any other endpoint. Environment proxies are not used, and redirects to a different
+  host are not followed.
+- The route is rate limited like the other proxy routes, since one call queries every host.
+  A failing endpoint is logged at `WARN` once per window, with every failure at debug level.
+- A single endpoint's response is capped at 4 MiB; a larger one counts as a failure.
+- `/olla/proxy/api/ps` is unchanged and still goes to a single instance; use the Ollama prefix
+  for the merged view.
+- The whole fan-out is bounded to a fixed 5 seconds (not configurable). An endpoint that errors, times out or returns
+  malformed JSON is left out and the response carries `X-Olla-Partial: N of M endpoints failed`.
+  If every endpoint fails the response is `502`. With no healthy Ollama endpoints it is
+  `{"models":[]}`.
 
-```json
-{
-  "modelfile": "FROM llama3.2.Q4_0.gguf\nPARAMETER temperature 0.7\nPARAMETER top_p 0.9",
-  "parameters": "temperature 0.7\ntop_p 0.9",
-  "template": "{{ .System }}\nUser: {{ .Prompt }}\nAssistant:",
-  "details": {
-    "parent_model": "",
-    "format": "gguf",
-    "family": "llama",
-    "families": ["llama"],
-    "parameter_size": "3.2B",
-    "quantization_level": "Q4_0"
-  },
-  "model_info": {
-    "general.architecture": "llama",
-    "general.file_type": "Q4_0",
-    "general.parameter_count": 3200000000,
-    "general.quantization_version": 2
-  }
-}
-```
+Ollama has no `/api/list` endpoint (`ollama list` calls `/api/tags`, `ollama ps` calls `/api/ps`).
+Olla no longer registers one; a request to it is forwarded like any other unlisted path.
 
 ## Model Management
 
-The following endpoints are proxied but typically used for model management:
+These endpoints are recognised but deliberately **not supported** in Olla's multi-instance proxy. Each returns HTTP 501; perform model management directly against the relevant Ollama backend.
 
-- **POST /olla/ollama/api/pull** - Download a model from Ollama registry
-- **POST /olla/ollama/api/push** - Upload a model to Ollama registry
+- **POST /olla/ollama/api/pull** - Download a model from the Ollama registry
+- **POST /olla/ollama/api/push** - Upload a model to the Ollama registry
 - **POST /olla/ollama/api/copy** - Create a copy of a model
 - **DELETE /olla/ollama/api/delete** - Remove a model
 - **POST /olla/ollama/api/create** - Create a model from a Modelfile
-- **GET /olla/ollama/api/ps** - List currently loaded models
+- **POST /olla/ollama/api/blobs/{digest}** - Upload a blob for `create`
+
+These answer 501 to every HTTP method, not just the one Ollama uses.
 
 ## Request Headers
 

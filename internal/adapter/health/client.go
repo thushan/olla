@@ -53,8 +53,11 @@ func (hc *HealthClient) Check(ctx context.Context, endpoint *domain.Endpoint) (r
 
 	healthCheckURL := endpoint.GetHealthCheckURLString()
 
-	// Check circuit breaker first
-	if hc.circuitBreaker.IsOpen(healthCheckURL) {
+	// Check circuit breaker first. attempt correlates this specific admitted
+	// probe (half-open case) with the RecordSuccess/RecordFailure call below -
+	// see CircuitBreaker.RecordSuccess for why that matters.
+	circuitOpen, attempt := hc.circuitBreaker.IsOpen(healthCheckURL, endpoint.CheckTimeout)
+	if circuitOpen {
 		result = domain.HealthCheckResult{
 			Status:     domain.StatusOffline,
 			Error:      ErrCircuitBreakerOpen,
@@ -105,15 +108,15 @@ func (hc *HealthClient) Check(ctx context.Context, endpoint *domain.Endpoint) (r
 	// responding; counting them as failures would trip the CB on misconfigured
 	// credentials or a throttled endpoint, hiding the real cause from the operator.
 	if lastErr != nil {
-		hc.circuitBreaker.RecordFailure(healthCheckURL)
+		hc.circuitBreaker.RecordFailure(healthCheckURL, attempt)
 	} else {
 		switch result.Status {
 		case domain.StatusConfigError, domain.StatusRateLimited:
 			// Do not trip the circuit breaker; this is an operator or rate error, not downtime.
 		case domain.StatusHealthy, domain.StatusBusy:
-			hc.circuitBreaker.RecordSuccess(healthCheckURL)
+			hc.circuitBreaker.RecordSuccess(healthCheckURL, attempt)
 		default:
-			hc.circuitBreaker.RecordFailure(healthCheckURL)
+			hc.circuitBreaker.RecordFailure(healthCheckURL, attempt)
 		}
 	}
 
@@ -260,9 +263,8 @@ func shouldRetry(err error, errorType domain.HealthCheckErrorType) bool {
 		return true
 	case domain.ErrorTypeHTTPError:
 		// Only retry certain HTTP errors
-		var netErr net.Error
-		if errors.As(err, &netErr) {
-			return netErr.Temporary()
+		if netErr, ok := errors.AsType[net.Error](err); ok {
+			return netErr.Timeout()
 		}
 		return false
 	default:
@@ -276,8 +278,7 @@ func classifyError(err error) domain.HealthCheckErrorType {
 		return domain.ErrorTypeCircuitOpen
 	}
 
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
 		if netErr.Timeout() {
 			return domain.ErrorTypeTimeout
 		}
@@ -353,16 +354,10 @@ func calculateBackoff(endpoint *domain.Endpoint, success bool) (time.Duration, i
 	}
 
 	// Calculate the multiplier for subsequent failures (exponential: 2, 4, 8...)
-	multiplier := endpoint.BackoffMultiplier * 2
-	if multiplier > MaxBackoffMultiplier {
-		multiplier = MaxBackoffMultiplier
-	}
+	multiplier := min(endpoint.BackoffMultiplier*2, MaxBackoffMultiplier)
 
 	// Use the current BackoffMultiplier for interval (not the new one)
-	backoffInterval := endpoint.CheckInterval * time.Duration(endpoint.BackoffMultiplier)
-	if backoffInterval > MaxBackoffSeconds {
-		backoffInterval = MaxBackoffSeconds
-	}
+	backoffInterval := min(endpoint.CheckInterval*time.Duration(endpoint.BackoffMultiplier), MaxBackoff)
 
 	return backoffInterval, multiplier
 }

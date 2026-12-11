@@ -279,9 +279,7 @@ func benchmarkHighThroughput(b *testing.B, suite ProxyTestSuite) {
 	close(requests)
 
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range requests {
 				req, stats, rlog := createTestRequestWithBody("GET", "/api/test", "")
 				w := httptest.NewRecorder()
@@ -291,7 +289,7 @@ func benchmarkHighThroughput(b *testing.B, suite ProxyTestSuite) {
 					b.Errorf("Request failed: %v", err)
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -377,7 +375,7 @@ func benchmarkStatsCollection(b *testing.B, suite ProxyTestSuite) {
 	b.ReportAllocs()
 
 	for range b.N {
-		_, err := proxy.GetStats(context.Background())
+		_, err := proxy.GetStats(b.Context())
 		if err != nil {
 			b.Fatalf("GetStats failed: %v", err)
 		}
@@ -443,7 +441,7 @@ func BenchmarkProxyStats(b *testing.B) {
 			b.ReportAllocs()
 
 			for range b.N {
-				_, err := proxy.GetStats(context.Background())
+				_, err := proxy.GetStats(b.Context())
 				if err != nil {
 					b.Fatalf("GetStats failed: %v", err)
 				}
@@ -566,11 +564,11 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 		for i := range b.N {
 			// Alternate between checking state and recording success/failure
 			if i%3 == 0 {
-				cb.IsOpen(endpoint)
+				cb.IsOpen(endpoint, 2*time.Second)
 			} else if i%3 == 1 {
-				cb.RecordSuccess(endpoint)
+				cb.RecordSuccess(endpoint, 0)
 			} else {
-				cb.RecordFailure(endpoint)
+				cb.RecordFailure(endpoint, 0)
 			}
 		}
 	})
@@ -585,11 +583,11 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 		for range b.N {
 			// Simulate failure scenarios
 			for range 5 {
-				cb.RecordFailure(endpoint)
+				cb.RecordFailure(endpoint, 0)
 			}
-			cb.IsOpen(endpoint)
+			cb.IsOpen(endpoint, 2*time.Second)
 			// Reset by recording success
-			cb.RecordSuccess(endpoint)
+			cb.RecordSuccess(endpoint, 0)
 		}
 	})
 
@@ -609,14 +607,15 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 			for pb.Next() {
 				endpoint := endpoints[i%len(endpoints)]
 				if i%4 == 0 {
-					cb.IsOpen(endpoint)
+					cb.IsOpen(endpoint, 2*time.Second)
 				} else if i%4 == 1 {
-					cb.RecordSuccess(endpoint)
+					cb.RecordSuccess(endpoint, 0)
 				} else if i%4 == 2 {
-					cb.RecordFailure(endpoint)
+					cb.RecordFailure(endpoint, 0)
 				} else {
 					// Check if should try (inverse of IsOpen)
-					_ = !cb.IsOpen(endpoint)
+					open, _ := cb.IsOpen(endpoint, 2*time.Second)
+					_ = !open
 				}
 				i++
 			}

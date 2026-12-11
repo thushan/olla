@@ -199,6 +199,10 @@ The following endpoints are supported by the Ollama integration profile:
     <td>Generate Embeddings</td>
   </tr>
   <tr>
+    <td><code>/api/embed</code></td>
+    <td>Generate Embeddings (supersedes <code>/api/embeddings</code>)</td>
+  </tr>
+  <tr>
     <td><code>/api/tags</code></td>
     <td>List Local Models</td>
   </tr>
@@ -222,7 +226,17 @@ The following endpoints are supported by the Ollama integration profile:
     <td><code>/v1/embeddings</code></td>
     <td>Embeddings (OpenAI format)</td>
   </tr>
+  <tr>
+    <td><code>/api/ps</code></td>
+    <td>Models Currently Loaded (merged across Ollama endpoints)</td>
+  </tr>
+  <tr>
+    <td><code>/api/version</code></td>
+    <td>Ollama Version</td>
+  </tr>
 </table>
+
+Model management (<code>/api/pull</code>, <code>/api/push</code>, <code>/api/create</code>, <code>/api/copy</code>, <code>/api/delete</code> and <code>/api/blobs/{digest}</code>) is not proxied: it changes one instance's model store, so Olla returns 501. Run those against the Ollama instance directly.
 
 ## Usage Examples
 
@@ -295,6 +309,10 @@ curl -X POST http://localhost:40114/olla/ollama/api/embeddings \
     "prompt": "The quick brown fox jumps over the lazy dog"
   }'
 ```
+
+The newer `/api/embed` endpoint works the same way. Olla checks its `model` field against the models it knows, and a name without a tag is looked up as `name:latest`, so `nomic-embed-text` and `nomic-embed-text:latest` reach the same model.
+
+Newer Ollama releases report each model's `capabilities` in `/api/tags`. Olla types a model that lists `embedding` but not `completion` as `embeddings`, so `/v1/embeddings` requests are routed to it and `?type=embeddings` on `/olla/models` includes it. A model that lists `vision` is typed `vlm` (it still generates text) and gets the `vision` capability, so `?type=vlm` and `?capability=vision` list it; `tools` becomes the `function_calling` capability. A request that names no model but carries images or `tools` is steered to hosts with such a model. Older Ollama versions omit the field and their models stay untyped; vision models are then recognised by name only.
 
 ### List Available Models
 
@@ -479,7 +497,7 @@ models:
       - "deepseek-coder*"
       - "qwen*coder*"
       
-# Context window detection
+  # Context window detection
   context_patterns:
     - pattern: "*-32k*"
       context: 32768
@@ -595,7 +613,6 @@ curl -X POST http://localhost:40114/olla/ollama/api/generate \
      model_sizes:
        - patterns: ["7b"]
          min_memory_gb: 8
-         max_concurrent: 1
    ```
 
 ### Connection Refused
@@ -628,8 +645,6 @@ With multiple Ollama instances, enable unification:
 ```yaml
 model_registry:
   enable_unifier: true
-  unification:
-    enabled: true
 ```
 
 This provides a single model catalogue across all instances.
@@ -640,8 +655,8 @@ Account for model loading times:
 
 ```yaml
 proxy:
-  response_timeout: 600s  # 10 minutes for large models (default)
-  connection_timeout: 30s  # Default connection timeout
+  response_timeout: 600s  # 10 minutes for large models
+  connection_timeout: 60s  # Default connection timeout
   
 discovery:
   static:
@@ -655,29 +670,25 @@ discovery:
 #### For GPU Servers
 
 ```yaml
-endpoints:
-  - url: "http://gpu-server:11434"
-    name: "ollama-gpu"
-    priority: 100  # Prefer GPU
-    
-resources:
-  concurrency_limits:
-    - min_memory_gb: 0
-      max_concurrent: 4  # GPU can handle multiple
+discovery:
+  static:
+    endpoints:
+      - url: "http://gpu-server:11434"
+        name: "ollama-gpu"
+        type: "ollama"
+        priority: 100  # Prefer GPU
 ```
 
 #### For CPU Servers
 
 ```yaml
-endpoints:
-  - url: "http://cpu-server:11434"
-    name: "ollama-cpu"
-    priority: 50  # Lower priority
-    
-resources:
-  concurrency_limits:
-    - min_memory_gb: 0
-      max_concurrent: 1  # CPU limited to one
+discovery:
+  static:
+    endpoints:
+      - url: "http://cpu-server:11434"
+        name: "ollama-cpu"
+        type: "ollama"
+        priority: 50  # Lower priority
 ```
 
 ### 4. Monitor Performance
@@ -757,3 +768,7 @@ aider --openai-api-base http://localhost:40114/olla/ollama/v1 \
 - [Model Unification](../../concepts/model-unification.md) - Understand model management
 - [Load Balancing](../../concepts/load-balancing.md) - Configure multi-instance setups
 - [OpenWebUI Integration](../frontend/openwebui.md) - Set up web interface
+
+## Further Reading
+
+- TensorFoundry's [LLM Inference Servers Compared](https://tensorfoundry.io/blog/llm-inference-servers-compared) - how Ollama compares with vLLM, SGLang, llama.cpp and others

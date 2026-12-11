@@ -1,14 +1,23 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/thushan/olla/internal/adapter/security"
 	"github.com/thushan/olla/internal/adapter/translator"
+	"github.com/thushan/olla/internal/app/handlers/dashboard"
+	"github.com/thushan/olla/internal/app/middleware"
 	"github.com/thushan/olla/internal/core/constants"
 	"github.com/thushan/olla/internal/core/domain"
+	"github.com/thushan/olla/internal/util"
 )
+
+// openAIModelsPath is the OpenAI-format model listing, relative to a provider prefix.
+const openAIModelsPath = "v1/models"
 
 // staticRoute captures the minimal routing info needed when profile loading is unavailable
 type staticRoute struct {
@@ -17,6 +26,7 @@ type staticRoute struct {
 	description string
 	method      string
 	isProxy     bool
+	rateLimited bool // takes the proxy security chain without being the catch-all
 }
 
 // staticProvider bundles routes with their URL prefixes for test scenarios
@@ -25,14 +35,21 @@ type staticProvider struct {
 	routes   []staticRoute
 }
 
+// dashboardHandlerFactory constructs the dashboard's static-asset handler. A
+// package-level var (rather than calling dashboard.Handler directly) so tests
+// can substitute a cheap stub and observe whether construction happened,
+// without adding test-only instrumentation to the dashboard package itself.
+var dashboardHandlerFactory = dashboard.Handler
+
 // registerRoutes sets up the complete HTTP routing table
 func (a *Application) registerRoutes() {
 	// Internal health and monitoring endpoints come first - they're critical
 	// for operations and shouldn't depend on any provider configuration
 	a.routeRegistry.RegisterWithMethod(constants.DefaultHealthCheckEndpoint, a.healthHandler, "Health check endpoint", "GET")
-	a.routeRegistry.RegisterWithMethod("/internal/status", a.statusHandler, "Endpoint status", "GET")
-	a.routeRegistry.RegisterWithMethod("/internal/status/endpoints", a.endpointsStatusHandler, "Endpoints status", "GET")
-	a.routeRegistry.RegisterWithMethod("/internal/status/models", a.modelsStatusHandler, "Models status", "GET")
+	a.routeRegistry.RegisterWithMethod("/internal/status", middleware.GzipFunc(a.statusHandler), "Endpoint status", "GET")
+	a.routeRegistry.RegisterWithMethod(constants.DefaultMetricsEndpoint, a.metricsHandler, "Prometheus metrics", "GET")
+	a.routeRegistry.RegisterWithMethod("/internal/status/endpoints", middleware.GzipFunc(a.endpointsStatusHandler), "Endpoints status", "GET")
+	a.routeRegistry.RegisterWithMethod("/internal/status/models", middleware.GzipFunc(a.modelsStatusHandler), "Models status", "GET")
 	a.routeRegistry.RegisterWithMethod("/internal/stats/models", a.modelStatsHandler, "Model statistics", "GET")
 	a.routeRegistry.RegisterWithMethod("/internal/stats/translators", a.translatorStatsHandler, "Translator statistics", "GET")
 	a.routeRegistry.RegisterWithMethod("/internal/stats/sticky", a.stickyStatsHandler, "Sticky session statistics", "GET")
@@ -41,7 +58,7 @@ func (a *Application) registerRoutes() {
 
 	// Unified model views aggregate across all providers
 	a.routeRegistry.RegisterWithMethod("/olla/models", a.unifiedModelsHandler, "Unified models listing with filtering", "GET")
-	a.routeRegistry.RegisterWithMethod("/olla/models/", a.unifiedModelByAliasHandler, "Get unified model by ID or alias", "GET")
+	a.routeRegistry.RegisterWithMethod(constants.PathOllaModelsPrefix, a.unifiedModelByAliasHandler, "Get unified model by ID or alias", "GET")
 
 	// Legacy proxy paths for backward compatibility
 	a.routeRegistry.RegisterProxyRoute("/olla/proxy/", a.proxyHandler, "Olla API proxy endpoint (sherpa)", "POST")
@@ -54,6 +71,72 @@ func (a *Application) registerRoutes() {
 
 	// Provider routes are built from YAML configs when available
 	a.registerProviderRoutes()
+
+	// Dashboard mounts last so its /internal/ui/ subtree cannot shadow any
+	// provider or internal route registered above.
+	a.mountDashboard()
+}
+
+// mountDashboard registers the dashboard subtree, gated by cfg.Enabled. The
+// collision check is belt-and-braces defence against a future regression:
+// every route registered above is either an /olla/ prefixed proxy route or a
+// fixed literal distinct from /internal/ui/ and /internal/ui, so this is
+// never expected to fire. On detecting a collision we log Error and skip
+// mounting (fail safe: never mount something shadowed, never take the server
+// down over a defensive check). See simple-dashboard.md §5.
+//
+// Both routes RegisterRoutes claims - the trailing-slash subtree and the
+// exact slashless redirect - are checked here. registerWithMethod stores
+// routes in a plain map keyed by pattern, so a pre-existing registration on
+// either path would otherwise be silently overwritten (last write wins, no
+// panic) rather than caught.
+//
+// dashboard.Handler() is only called from inside the enabled branch below,
+// not passed as an argument evaluated unconditionally: constructing it walks
+// and SHA-256-hashes the entire embedded SPA bundle (~300KB) to build the
+// per-asset cache, real work that a disabled dashboard has no reason to pay.
+// Keep the enabled check textually gating the Handler() call so this stays
+// obviously true by inspection rather than relying on evaluation-order
+// subtlety.
+func (a *Application) mountDashboard() {
+	routes := a.routeRegistry.GetRoutes()
+	if _, exists := routes[dashboard.DashboardRoute]; exists {
+		a.logger.Error("dashboard route collision; skipping mount",
+			"route", dashboard.DashboardRoute)
+		return
+	}
+	if _, exists := routes[dashboard.SlashlessDashboardRoute]; exists {
+		a.logger.Error("dashboard route collision; skipping mount",
+			"route", dashboard.SlashlessDashboardRoute)
+		return
+	}
+	if !a.Config.Dashboard.Enabled {
+		return
+	}
+	dashboard.RegisterRoutes(a.routeRegistry, a.Config.Dashboard, a.logger, dashboardHandlerFactory(), a.throttles)
+}
+
+// translatorRejectWriter returns the writer that formats a security rejection in the
+// translator's own error schema, or nil (plain text) when it has none. The quiet variant
+// is preferred: the rate limiter already reports the rejection through its sampled log.
+func translatorRejectWriter(trans translator.RequestTranslator) security.RejectFunc {
+	var write func(w http.ResponseWriter, err error, statusCode int)
+	switch ew := trans.(type) {
+	case translator.QuietErrorWriter:
+		write = ew.WriteErrorQuiet
+	case translator.ErrorWriter:
+		write = ew.WriteError
+	default:
+		return nil
+	}
+	return func(w http.ResponseWriter, status int, message string) {
+		// The access-log middleware that assigns the request ID sits behind the security
+		// chain, so a rejection has none yet; SDKs read request-id for correlation.
+		if w.Header().Get(constants.HeaderXOllaRequestID) == "" {
+			w.Header().Set(constants.HeaderXOllaRequestID, util.GenerateRequestID())
+		}
+		write(w, errors.New(message), status)
+	}
 }
 
 // registerTranslatorRoutes dynamically registers routes for all translators
@@ -74,12 +157,19 @@ func (a *Application) registerTranslatorRoutes() {
 		if pathProvider, ok := trans.(translator.PathProvider); ok {
 			path := pathProvider.GetAPIPath()
 			handler := a.translationHandler(trans)
+			reject := translatorRejectWriter(trans)
+			bodyLimit := translatorBodyLimit(trans)
 
-			a.routeRegistry.RegisterWithMethod(
+			// Translator routes are inference entry points (Claude Code's main path), so
+			// they register through RegisterTranslatorRoute to sit behind the rate and
+			// size limits like proxy routes. A translator added later is covered too.
+			a.routeRegistry.RegisterTranslatorRoute(
 				path,
 				handler,
 				name+" Messages API",
 				"POST",
+				reject,
+				bodyLimit,
 			)
 
 			// Register models endpoint for translators
@@ -87,11 +177,13 @@ func (a *Application) registerTranslatorRoutes() {
 			modelsPath := extractBasePath(path) + "/models"
 			modelsHandler := a.translatorModelsHandler(trans)
 
-			a.routeRegistry.RegisterWithMethod(
+			a.routeRegistry.RegisterTranslatorRoute(
 				modelsPath,
 				modelsHandler,
 				name+" Models API",
 				"GET",
+				reject,
+				bodyLimit,
 			)
 
 			// Register token counting endpoint for translators that support it
@@ -100,11 +192,13 @@ func (a *Application) registerTranslatorRoutes() {
 				tokenCountPath := path + "/count_tokens"
 				tokenCountHandler := a.tokenCountHandler(trans)
 
-				a.routeRegistry.RegisterWithMethod(
+				a.routeRegistry.RegisterTranslatorRoute(
 					tokenCountPath,
 					tokenCountHandler,
 					name+" Token Count API",
 					"POST",
+					reject,
+					bodyLimit,
 				)
 
 				a.logger.Debug("Registered translator routes",
@@ -186,6 +280,16 @@ func (a *Application) registerProviderRoutes() {
 	}
 }
 
+// hasModelListingFormat reports whether a converter exists for a profile's
+// response format, i.e. whether Olla can answer a native model listing in it.
+func (a *Application) hasModelListingFormat(format string) bool {
+	return format != "" && a.converterFactory != nil && slices.Contains(a.converterFactory.GetSupportedFormats(), format)
+}
+
+// routeMethodAny labels a route that answers every HTTP method. The registry only
+// records Method for the startup table, so a specific verb there would misstate it.
+const routeMethodAny = "ANY"
+
 // registerProviderPrefixRoutes creates the full routing table for one provider prefix.
 // This handles both native endpoints (e.g., Ollama's /api/tags) and OpenAI compatibility.
 func (a *Application) registerProviderPrefixRoutes(prefix, profileName string, config *domain.ProfileConfig) {
@@ -204,31 +308,43 @@ func (a *Application) registerProviderPrefixRoutes(prefix, profileName string, c
 				a.ollamaModelsHandler,
 				prefix+" models listing", "GET")
 
-			// Ollama-specific model inspection
-			a.routeRegistry.RegisterWithMethod(basePath+"api/list",
+			// Loaded state lives on each instance, so /api/ps is fanned out and merged
+			// rather than forwarded to whichever instance the balancer picks.
+			// It fans out to every Ollama host, so it takes the proxy route's rate-limit
+			// chain (the registry applies that to proxy routes only), as it did when it
+			// was forwarded through the proxy.
+			a.routeRegistry.RegisterProxyRoute(basePath+"api/ps",
 				a.ollamaRunningModelsHandler,
 				prefix+" running models", "GET")
 			a.routeRegistry.RegisterWithMethod(basePath+"api/show",
 				a.ollamaModelShowHandler,
-				prefix+" model details", "POST")
+				prefix+" model details", routeMethodAny)
 
-			// Model management would require persistent storage - explicitly unsupported
-			a.routeRegistry.RegisterWithMethod(basePath+"api/pull", a.unsupportedModelManagementHandler, "Model pull (unsupported)", "POST")
-			a.routeRegistry.RegisterWithMethod(basePath+"api/push", a.unsupportedModelManagementHandler, "Model push (unsupported)", "POST")
-			a.routeRegistry.RegisterWithMethod(basePath+"api/create", a.unsupportedModelManagementHandler, "Model create (unsupported)", "POST")
-			a.routeRegistry.RegisterWithMethod(basePath+"api/copy", a.unsupportedModelManagementHandler, "Model copy (unsupported)", "POST")
-			a.routeRegistry.RegisterWithMethod(basePath+"api/delete", a.unsupportedModelManagementHandler, "Model delete (unsupported)", "DELETE")
-		} else {
-			// Generic providers only need their discovery endpoint
+			// Model management would require persistent storage - explicitly unsupported.
+			// RouteRegistry.WireUp does not filter by method, so these answer 501 to every
+			// method (HEAD and OPTIONS included); routeMethodAny says so in the route table.
+			a.routeRegistry.RegisterWithMethod(basePath+"api/pull", a.unsupportedModelManagementHandler, "Model pull (unsupported)", routeMethodAny)
+			a.routeRegistry.RegisterWithMethod(basePath+"api/push", a.unsupportedModelManagementHandler, "Model push (unsupported)", routeMethodAny)
+			a.routeRegistry.RegisterWithMethod(basePath+"api/create", a.unsupportedModelManagementHandler, "Model create (unsupported)", routeMethodAny)
+			a.routeRegistry.RegisterWithMethod(basePath+"api/copy", a.unsupportedModelManagementHandler, "Model copy (unsupported)", routeMethodAny)
+			a.routeRegistry.RegisterWithMethod(basePath+"api/delete", a.unsupportedModelManagementHandler, "Model delete (unsupported)", routeMethodAny)
+			// blob upload is the first step of api/create, so it is refused with it
+			a.routeRegistry.RegisterWithMethod(basePath+"api/blobs/", a.unsupportedModelManagementHandler, "Model blobs (unsupported)", routeMethodAny)
+		} else if a.hasModelListingFormat(config.Request.ResponseFormat) {
+			// Serve the discovery path from the registry in the profile's own
+			// response format. A format with no converter means the discovery
+			// path is not a model listing Olla can reproduce (TEI's /info is
+			// model metadata), so the route is left to the catch-all proxy and
+			// forwarded verbatim to the backend.
 			a.routeRegistry.RegisterWithMethod(nativePath,
-				a.genericProviderModelsHandler(prefix, "native"),
+				a.genericProviderModelsHandler(prefix, config.Request.ResponseFormat),
 				prefix+" models", "GET")
 		}
 	}
 
 	// OpenAI compatibility enables cross-provider client support
 	if config.API.OpenAICompatible {
-		openAIPath := basePath + "v1/models"
+		openAIPath := basePath + openAIModelsPath
 
 		// Provider-specific handlers optimise for their unique response formats
 		switch profileName {
@@ -283,7 +399,7 @@ func getStaticProviders(a *Application) map[string]staticProvider {
 			prefixes: []string{constants.ProviderTypeLemonade},
 			routes: []staticRoute{
 				{path: "api/v1/models", handler: a.genericProviderModelsHandler(constants.ProviderTypeLemonade, constants.ProviderTypeOpenAI), description: "Lemonade models (OpenAI format)", method: "GET"},
-				{path: "v1/models", handler: a.genericProviderModelsHandler(constants.ProviderTypeLemonade, constants.ProviderTypeOpenAI), description: "Lemonade models (OpenAI format alt path)", method: "GET"},
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeLemonade, constants.ProviderTypeOpenAI), description: "Lemonade models (OpenAI format alt path)", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "Lemonade proxy", isProxy: true},
 			},
 		},
@@ -291,14 +407,15 @@ func getStaticProviders(a *Application) map[string]staticProvider {
 			prefixes: []string{constants.ProviderTypeOllama},
 			routes: []staticRoute{
 				{path: "api/tags", handler: a.ollamaModelsHandler, description: "models listing", method: "GET"},
-				{path: "v1/models", handler: a.ollamaOpenAIModelsHandler, description: "models (OpenAI format)", method: "GET"},
-				{path: "api/list", handler: a.ollamaRunningModelsHandler, description: "running models", method: "GET"},
-				{path: "api/show", handler: a.ollamaModelShowHandler, description: "model details", method: "POST"},
-				{path: "api/pull", handler: a.unsupportedModelManagementHandler, description: "Model pull (unsupported)", method: "POST"},
-				{path: "api/push", handler: a.unsupportedModelManagementHandler, description: "Model push (unsupported)", method: "POST"},
-				{path: "api/create", handler: a.unsupportedModelManagementHandler, description: "Model create (unsupported)", method: "POST"},
-				{path: "api/copy", handler: a.unsupportedModelManagementHandler, description: "Model copy (unsupported)", method: "POST"},
-				{path: "api/delete", handler: a.unsupportedModelManagementHandler, description: "Model delete (unsupported)", method: "DELETE"},
+				{path: openAIModelsPath, handler: a.ollamaOpenAIModelsHandler, description: "models (OpenAI format)", method: "GET"},
+				{path: "api/ps", handler: a.ollamaRunningModelsHandler, description: "running models", method: "GET", rateLimited: true},
+				{path: "api/show", handler: a.ollamaModelShowHandler, description: "model details", method: routeMethodAny},
+				{path: "api/pull", handler: a.unsupportedModelManagementHandler, description: "Model pull (unsupported)", method: routeMethodAny},
+				{path: "api/push", handler: a.unsupportedModelManagementHandler, description: "Model push (unsupported)", method: routeMethodAny},
+				{path: "api/create", handler: a.unsupportedModelManagementHandler, description: "Model create (unsupported)", method: routeMethodAny},
+				{path: "api/copy", handler: a.unsupportedModelManagementHandler, description: "Model copy (unsupported)", method: routeMethodAny},
+				{path: "api/delete", handler: a.unsupportedModelManagementHandler, description: "Model delete (unsupported)", method: routeMethodAny},
+				{path: "api/blobs/", handler: a.unsupportedModelManagementHandler, description: "Model blobs (unsupported)", method: routeMethodAny},
 				{path: "", handler: a.providerProxyHandler, description: "proxy", isProxy: true},
 			},
 		},
@@ -306,7 +423,7 @@ func getStaticProviders(a *Application) map[string]staticProvider {
 			// Mirror the prefixes from lmstudio.yaml for consistency
 			prefixes: []string{constants.ProviderPrefixLMStudio1, constants.ProviderPrefixLMStudio2, constants.ProviderPrefixLMStudio3},
 			routes: []staticRoute{
-				{path: "v1/models", handler: a.lmstudioOpenAIModelsHandler, description: "models (OpenAI format)", method: "GET"},
+				{path: openAIModelsPath, handler: a.lmstudioOpenAIModelsHandler, description: "models (OpenAI format)", method: "GET"},
 				{path: "api/v1/models", handler: a.lmstudioOpenAIModelsHandler, description: "models (OpenAI format alt path)", method: "GET"},
 				{path: "api/v0/models", handler: a.lmstudioEnhancedModelsHandler, description: "enhanced models", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "proxy", isProxy: true},
@@ -315,29 +432,59 @@ func getStaticProviders(a *Application) map[string]staticProvider {
 		constants.ProviderTypeOpenAI: {
 			prefixes: []string{constants.ProviderTypeOpenAI},
 			routes: []staticRoute{
-				{path: "v1/models", handler: a.openaiModelsHandler, description: "OpenAI-compatible models", method: "GET"},
+				{path: openAIModelsPath, handler: a.openaiModelsHandler, description: "OpenAI-compatible models", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "OpenAI-compatible proxy", isProxy: true},
 			},
 		},
 		constants.ProviderTypeLMDeploy: {
 			prefixes: []string{constants.ProviderTypeLMDeploy},
 			routes: []staticRoute{
-				{path: "v1/models", handler: a.genericProviderModelsHandler(constants.ProviderTypeLMDeploy, constants.ProviderTypeOpenAI), description: "LMDeploy models (OpenAI format)", method: "GET"},
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeLMDeploy, constants.ProviderTypeOpenAI), description: "LMDeploy models (OpenAI format)", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "LMDeploy proxy", isProxy: true},
 			},
 		},
 		constants.ProviderTypeSGLang: {
 			prefixes: []string{constants.ProviderTypeSGLang},
 			routes: []staticRoute{
-				{path: "v1/models", handler: a.genericProviderModelsHandler(constants.ProviderTypeSGLang, constants.ProviderTypeOpenAI), description: "SGLang models (OpenAI format)", method: "GET"},
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeSGLang, constants.ProviderTypeOpenAI), description: "SGLang models (OpenAI format)", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "SGLang proxy", isProxy: true},
 			},
 		},
 		constants.ProviderTypeVLLM: {
 			prefixes: []string{constants.ProviderTypeVLLM},
 			routes: []staticRoute{
-				{path: "v1/models", handler: a.genericProviderModelsHandler(constants.ProviderTypeVLLM, constants.ProviderTypeOpenAI), description: "vLLM models (OpenAI format)", method: "GET"},
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeVLLM, constants.ProviderTypeOpenAI), description: "vLLM models (OpenAI format)", method: "GET"},
 				{path: "", handler: a.providerProxyHandler, description: "vLLM proxy", isProxy: true},
+			},
+		},
+		constants.ProviderTypeOMLX: {
+			prefixes: []string{constants.ProviderPrefixOMLX},
+			routes: []staticRoute{
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeOMLX, constants.ProviderTypeOpenAI), description: "oMLX models (OpenAI format)", method: "GET"},
+				{path: "", handler: a.providerProxyHandler, description: "oMLX proxy", isProxy: true},
+			},
+		},
+		constants.ProviderTypeRapidMLX: {
+			prefixes: []string{constants.ProviderPrefixRapidMLX},
+			routes: []staticRoute{
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeRapidMLX, constants.ProviderTypeOpenAI), description: "Rapid-MLX models (OpenAI format)", method: "GET"},
+				{path: "", handler: a.providerProxyHandler, description: "Rapid-MLX proxy", isProxy: true},
+			},
+		},
+		constants.ProviderTypeDockerMR: {
+			prefixes: []string{constants.ProviderPrefixDockerMR},
+			routes: []staticRoute{
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeDockerMR, constants.ProviderTypeOpenAI), description: "Docker Model Runner models (OpenAI format)", method: "GET"},
+				{path: "", handler: a.providerProxyHandler, description: "Docker Model Runner proxy", isProxy: true},
+			},
+		},
+		constants.ProviderTypeTextEmbeddingsInference: {
+			prefixes: []string{constants.ProviderPrefixTextEmbeddingsInference1, constants.ProviderPrefixTextEmbeddingsInference2},
+			routes: []staticRoute{
+				// /info is TEI's discovery path - model metadata, not a listing -
+				// so it is left to the catch-all proxy and forwarded verbatim.
+				{path: openAIModelsPath, handler: a.genericProviderModelsHandler(constants.ProviderTypeTextEmbeddingsInference, constants.ProviderTypeOpenAI), description: "Text Embeddings Inference models (OpenAI format)", method: "GET"},
+				{path: "", handler: a.providerProxyHandler, description: "Text Embeddings Inference proxy", isProxy: true},
 			},
 		},
 	}
@@ -355,12 +502,13 @@ func (a *Application) registerStaticProviderRoutes() {
 
 			// Human-readable names for logging and debugging
 			displayName := providerName
-			if providerName == constants.ProviderTypeLMStudio {
+			switch providerName {
+			case constants.ProviderTypeLMStudio:
 				displayName = constants.ProviderDisplayLMStudio
 				if prefix != constants.ProviderPrefixLMStudio1 {
 					displayName += fmt.Sprintf(" (%s)", prefix)
 				}
-			} else if providerName == constants.ProviderTypeOllama {
+			case constants.ProviderTypeOllama:
 				displayName = constants.ProviderDisplayOllama
 			}
 
@@ -369,9 +517,12 @@ func (a *Application) registerStaticProviderRoutes() {
 				fullPath := basePath + route.path
 				desc := fmt.Sprintf("%s %s", displayName, route.description)
 
-				if route.isProxy {
+				switch {
+				case route.isProxy:
 					a.routeRegistry.RegisterProxyRoute(basePath, route.handler, desc, "")
-				} else {
+				case route.rateLimited:
+					a.routeRegistry.RegisterProxyRoute(fullPath, route.handler, desc, route.method)
+				default:
 					a.routeRegistry.RegisterWithMethod(fullPath, route.handler, desc, route.method)
 				}
 			}

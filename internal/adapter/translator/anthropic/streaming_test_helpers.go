@@ -24,7 +24,11 @@ func newTestTranslator() *Translator {
 	loggerCfg := &logger.Config{Level: "error", Theme: "default"}
 	log, _, _ := logger.New(loggerCfg)
 	styledLog := logger.NewPlainStyledLogger(log)
-	return NewTranslator(styledLog, createStreamingTestConfig())
+	tr, err := NewTranslator(styledLog, createStreamingTestConfig())
+	if err != nil {
+		panic("newTestTranslator: " + err.Error())
+	}
+	return tr
 }
 
 // createStreamingTestConfig creates a minimal config for streaming tests.
@@ -92,10 +96,38 @@ func doneChunk() string {
 	return "data: [DONE]\n\n"
 }
 
-// modelChunk creates the first chunk with model information.
-// Use this as the first chunk in a stream when you need to specify the model.
-func modelChunk(messageID, model, content string) string {
-	return textChunk(messageID, model, content)
+// usageOnlyChunk creates an OpenAI SSE chunk with choices:[] and a populated usage
+// object. This is the format vLLM (and other backends that respect include_usage=true)
+// use to deliver final token counts as a separate terminal chunk rather than attaching
+// them to the finish chunk. The message ID is included for completeness; clients
+// correlate by stream position rather than by ID.
+func usageOnlyChunk(messageID string, promptTokens, completionTokens int) string {
+	return fmt.Sprintf(
+		"data: {\"id\":\"%s\",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n\n",
+		messageID, promptTokens, completionTokens, promptTokens+completionTokens,
+	)
+}
+
+// reasoningChunk creates an OpenAI SSE chunk carrying reasoning text using the
+// "reasoning" field name (Ollama / LM Studio / Lemonade convention).
+func reasoningChunk(messageID, model, reasoning string) string {
+	if model != "" {
+		return fmt.Sprintf("data: {\"id\":\"%s\",\"model\":\"%s\",\"choices\":[{\"delta\":{\"reasoning\":\"%s\"},\"index\":0}]}\n\n",
+			messageID, model, reasoning)
+	}
+	return fmt.Sprintf("data: {\"id\":\"%s\",\"choices\":[{\"delta\":{\"reasoning\":\"%s\"},\"index\":0}]}\n\n",
+		messageID, reasoning)
+}
+
+// reasoningContentChunk creates an OpenAI SSE chunk carrying reasoning text using the
+// "reasoning_content" field name (vLLM / SGLang / DeepSeek convention).
+func reasoningContentChunk(messageID, model, reasoning string) string {
+	if model != "" {
+		return fmt.Sprintf("data: {\"id\":\"%s\",\"model\":\"%s\",\"choices\":[{\"delta\":{\"reasoning_content\":\"%s\"},\"index\":0}]}\n\n",
+			messageID, model, reasoning)
+	}
+	return fmt.Sprintf("data: {\"id\":\"%s\",\"choices\":[{\"delta\":{\"reasoning_content\":\"%s\"},\"index\":0}]}\n\n",
+		messageID, reasoning)
 }
 
 // Transform Execution Helpers
@@ -106,7 +138,7 @@ func modelChunk(messageID, model, content string) string {
 func executeTransform(t *testing.T, translator *Translator, stream io.Reader) *httptest.ResponseRecorder {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	err := translator.TransformStreamingResponse(context.Background(), stream, recorder, nil)
+	err := translator.TransformStreamingResponse(t.Context(), stream, recorder, nil)
 	require.NoError(t, err)
 	return recorder
 }
@@ -124,7 +156,7 @@ func executeTransformWithContext(t *testing.T, translator *Translator, ctx conte
 
 // parseAnthropicEvents parses SSE output into structured event maps.
 // Each event will have an "_event_type" field indicating the Anthropic event type.
-func parseAnthropicEvents(t *testing.T, body string) []map[string]interface{} {
+func parseAnthropicEvents(t *testing.T, body string) []map[string]any {
 	t.Helper()
 	events, err := parseAnthropicEventsWithErr(body)
 	require.NoError(t, err)
@@ -133,17 +165,17 @@ func parseAnthropicEvents(t *testing.T, body string) []map[string]interface{} {
 
 // parseAnthropicEventsWithErr parses events but returns the error instead of failing.
 // Use this when you want to test error handling.
-func parseAnthropicEventsWithErr(body string) ([]map[string]interface{}, error) {
-	var events []map[string]interface{}
+func parseAnthropicEventsWithErr(body string) ([]map[string]any, error) {
+	var events []map[string]any
 	lines := strings.Split(body, "\n")
 
 	var currentEvent string
 	for _, line := range lines {
-		if strings.HasPrefix(line, "event: ") {
-			currentEvent = strings.TrimPrefix(line, "event: ")
-		} else if strings.HasPrefix(line, "data: ") {
-			dataStr := strings.TrimPrefix(line, "data: ")
-			var data map[string]interface{}
+		if after, ok := strings.CutPrefix(line, "event: "); ok {
+			currentEvent = after
+		} else if after, ok := strings.CutPrefix(line, "data: "); ok {
+			dataStr := after
+			var data map[string]any
 			if err := json.Unmarshal([]byte(dataStr), &data); err != nil {
 				return nil, err
 			}
@@ -159,8 +191,8 @@ func parseAnthropicEventsWithErr(body string) ([]map[string]interface{}, error) 
 // -------------------
 
 // findEventsByType returns all events matching the specified type.
-func findEventsByType(events []map[string]interface{}, eventType string) []map[string]interface{} {
-	var matches []map[string]interface{}
+func findEventsByType(events []map[string]any, eventType string) []map[string]any {
+	var matches []map[string]any
 	for _, event := range events {
 		if event["_event_type"] == eventType {
 			matches = append(matches, event)
@@ -170,7 +202,7 @@ func findEventsByType(events []map[string]interface{}, eventType string) []map[s
 }
 
 // getEventByType returns the first event of the specified type, or nil if not found.
-func getEventByType(events []map[string]interface{}, eventType string) map[string]interface{} {
+func getEventByType(events []map[string]any, eventType string) map[string]any {
 	matches := findEventsByType(events, eventType)
 	if len(matches) > 0 {
 		return matches[0]
@@ -179,12 +211,12 @@ func getEventByType(events []map[string]interface{}, eventType string) map[strin
 }
 
 // countEventsByType returns the number of events of the specified type.
-func countEventsByType(events []map[string]interface{}, eventType string) int {
+func countEventsByType(events []map[string]any, eventType string) int {
 	return len(findEventsByType(events, eventType))
 }
 
 // getEventTypes returns a list of all event types in order.
-func getEventTypes(events []map[string]interface{}) []string {
+func getEventTypes(events []map[string]any) []string {
 	var types []string
 	for _, event := range events {
 		if eventType, ok := event["_event_type"].(string); ok {
@@ -195,7 +227,7 @@ func getEventTypes(events []map[string]interface{}) []string {
 }
 
 // hasEventType checks if at least one event of the type exists.
-func hasEventType(events []map[string]interface{}, eventType string) bool {
+func hasEventType(events []map[string]any, eventType string) bool {
 	return countEventsByType(events, eventType) > 0
 }
 
@@ -204,34 +236,34 @@ func hasEventType(events []map[string]interface{}, eventType string) bool {
 
 // assertEventSequence validates that events appear in the specified order.
 // This requires exact match of the sequence.
-func assertEventSequence(t *testing.T, events []map[string]interface{}, expectedTypes []string) {
+func assertEventSequence(t *testing.T, events []map[string]any, expectedTypes []string) {
 	t.Helper()
 	actualTypes := getEventTypes(events)
 	assert.Equal(t, expectedTypes, actualTypes, "Event sequence should match expected order")
 }
 
 // assertEventCount validates the number of events of a specific type.
-func assertEventCount(t *testing.T, events []map[string]interface{}, eventType string, expectedCount int) {
+func assertEventCount(t *testing.T, events []map[string]any, eventType string, expectedCount int) {
 	t.Helper()
 	actualCount := countEventsByType(events, eventType)
 	assert.Equal(t, expectedCount, actualCount, "Event count for %s should be %d", eventType, expectedCount)
 }
 
 // assertHasEventType asserts that at least one event of the type exists.
-func assertHasEventType(t *testing.T, events []map[string]interface{}, eventType string) {
+func assertHasEventType(t *testing.T, events []map[string]any, eventType string) {
 	t.Helper()
 	assert.True(t, hasEventType(events, eventType), "Should have at least one %s event", eventType)
 }
 
 // assertContentBlockCount validates the number of content blocks (start events).
-func assertContentBlockCount(t *testing.T, events []map[string]interface{}, expectedCount int) {
+func assertContentBlockCount(t *testing.T, events []map[string]any, expectedCount int) {
 	t.Helper()
 	assertEventCount(t, events, "content_block_start", expectedCount)
 }
 
 // assertBlocksClosed validates that all started blocks are also stopped.
 // This ensures proper block lifecycle management.
-func assertBlocksClosed(t *testing.T, events []map[string]interface{}) {
+func assertBlocksClosed(t *testing.T, events []map[string]any) {
 	t.Helper()
 	starts := countEventsByType(events, "content_block_start")
 	stops := countEventsByType(events, "content_block_stop")
@@ -240,7 +272,7 @@ func assertBlocksClosed(t *testing.T, events []map[string]interface{}) {
 
 // assertRequiredEvents checks that all essential Anthropic stream events are present.
 // A valid stream must have: message_start, message_stop, and typically message_delta.
-func assertRequiredEvents(t *testing.T, events []map[string]interface{}) {
+func assertRequiredEvents(t *testing.T, events []map[string]any) {
 	t.Helper()
 	assertHasEventType(t, events, "message_start")
 	assertHasEventType(t, events, "message_stop")
@@ -270,7 +302,7 @@ func assertSSEFormat(t *testing.T, body string) {
 			if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "data: ") {
 				dataFound = true
 				dataStr := strings.TrimPrefix(lines[i+1], "data: ")
-				var data map[string]interface{}
+				var data map[string]any
 				err := json.Unmarshal([]byte(dataStr), &data)
 				assert.NoError(t, err, "Data field should contain valid JSON")
 			}
@@ -284,27 +316,9 @@ func assertSSEFormat(t *testing.T, body string) {
 // Field Extraction Helpers
 // ------------------------
 
-// extractField safely extracts a nested field from an event map.
-// Example: extractField(event, "message", "usage", "input_tokens")
-func extractField(event map[string]interface{}, path ...string) (interface{}, bool) {
-	current := event
-	for i, key := range path {
-		if i == len(path)-1 {
-			val, ok := current[key]
-			return val, ok
-		}
-		next, ok := current[key].(map[string]interface{})
-		if !ok {
-			return nil, false
-		}
-		current = next
-	}
-	return nil, false
-}
-
 // getUsageTokens extracts token counts from a message_delta event.
-func getUsageTokens(event map[string]interface{}) (inputTokens, outputTokens float64, ok bool) {
-	usage, found := event["usage"].(map[string]interface{})
+func getUsageTokens(event map[string]any) (inputTokens, outputTokens float64, ok bool) {
+	usage, found := event["usage"].(map[string]any)
 	if !found {
 		return 0, 0, false
 	}
@@ -316,8 +330,8 @@ func getUsageTokens(event map[string]interface{}) (inputTokens, outputTokens flo
 }
 
 // getStopReason extracts the stop_reason from a message_delta event.
-func getStopReason(event map[string]interface{}) (string, bool) {
-	delta, ok := event["delta"].(map[string]interface{})
+func getStopReason(event map[string]any) (string, bool) {
+	delta, ok := event["delta"].(map[string]any)
 	if !ok {
 		return "", false
 	}
@@ -326,8 +340,8 @@ func getStopReason(event map[string]interface{}) (string, bool) {
 }
 
 // getContentBlockType extracts the type from a content_block_start event.
-func getContentBlockType(event map[string]interface{}) (string, bool) {
-	block, ok := event["content_block"].(map[string]interface{})
+func getContentBlockType(event map[string]any) (string, bool) {
+	block, ok := event["content_block"].(map[string]any)
 	if !ok {
 		return "", false
 	}
@@ -336,7 +350,7 @@ func getContentBlockType(event map[string]interface{}) (string, bool) {
 }
 
 // getContentBlockIndex extracts the index from a content block event.
-func getContentBlockIndex(event map[string]interface{}) (int, bool) {
+func getContentBlockIndex(event map[string]any) (int, bool) {
 	index, ok := event["index"].(float64)
 	if !ok {
 		return 0, false
@@ -361,7 +375,7 @@ func assertTextContent(t *testing.T, body string, content string) {
 }
 
 // assertStopReason validates the stop_reason in message_delta.
-func assertStopReason(t *testing.T, events []map[string]interface{}, expectedReason string) {
+func assertStopReason(t *testing.T, events []map[string]any, expectedReason string) {
 	t.Helper()
 	messageDelta := getEventByType(events, "message_delta")
 	require.NotNil(t, messageDelta, "message_delta event should exist")
@@ -371,22 +385,8 @@ func assertStopReason(t *testing.T, events []map[string]interface{}, expectedRea
 	assert.Equal(t, expectedReason, reason, "stop_reason should match expected")
 }
 
-// assertModelInMessageStart validates that the model appears in message_start event.
-func assertModelInMessageStart(t *testing.T, events []map[string]interface{}, expectedModel string) {
-	t.Helper()
-	messageStart := getEventByType(events, "message_start")
-	require.NotNil(t, messageStart, "message_start event should exist")
-
-	message, ok := messageStart["message"].(map[string]interface{})
-	require.True(t, ok, "message_start should have message field")
-
-	model, ok := message["model"].(string)
-	require.True(t, ok, "message should have model field")
-	assert.Equal(t, expectedModel, model, "model should match expected")
-}
-
 // assertUsageTokens validates token usage in message_delta event.
-func assertUsageTokens(t *testing.T, events []map[string]interface{}, expectedInput, expectedOutput int) {
+func assertUsageTokens(t *testing.T, events []map[string]any, expectedInput, expectedOutput int) {
 	t.Helper()
 	messageDelta := getEventByType(events, "message_delta")
 	require.NotNil(t, messageDelta, "message_delta event should exist")
@@ -397,9 +397,45 @@ func assertUsageTokens(t *testing.T, events []map[string]interface{}, expectedIn
 	assert.Equal(t, float64(expectedOutput), output, "output_tokens should match")
 }
 
+// assertThinkingContent validates that thinking text appears in a thinking_delta event.
+func assertThinkingContent(t *testing.T, body string, thinking string) {
+	t.Helper()
+	assert.Contains(t, body, fmt.Sprintf(`"thinking":"%s"`, thinking))
+}
+
+// assertThinkingBlockTransitionOrder validates that a thinking block stops before any
+// text or tool block starts. Anthropic requires thinking blocks to precede content.
+func assertThinkingBlockTransitionOrder(t *testing.T, events []map[string]any) {
+	t.Helper()
+
+	thinkingStopIdx := -1
+	firstContentOrToolStartIdx := -1
+
+	for i, event := range events {
+		switch event["_event_type"] {
+		case "content_block_stop":
+			// Find the stop for the thinking block (always opened first, so index 0).
+			if idx, ok := getContentBlockIndex(event); ok && idx == 0 && thinkingStopIdx == -1 {
+				// Confirm it was actually the thinking block by checking the corresponding start.
+				thinkingStopIdx = i
+			}
+		case "content_block_start":
+			bt, ok := getContentBlockType(event)
+			if ok && bt != contentTypeThinking && firstContentOrToolStartIdx == -1 {
+				firstContentOrToolStartIdx = i
+			}
+		}
+	}
+
+	if thinkingStopIdx > -1 && firstContentOrToolStartIdx > -1 {
+		assert.Less(t, thinkingStopIdx, firstContentOrToolStartIdx,
+			"thinking block must be stopped before any text/tool block starts")
+	}
+}
+
 // assertBlockTransitionOrder validates that text block stops before tool block starts.
 // This is critical for proper content block lifecycle when transitioning types.
-func assertBlockTransitionOrder(t *testing.T, events []map[string]interface{}) {
+func assertBlockTransitionOrder(t *testing.T, events []map[string]any) {
 	t.Helper()
 
 	// Find the text block stop and tool block start indices

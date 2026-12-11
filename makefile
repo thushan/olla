@@ -7,8 +7,44 @@ USER := $(shell git config user.name 2>/dev/null || whoami)
 TOOL := "make"
 
 # Tool versions (pinned)
-GOLANGCI_LINT_VERSION := v2.11.4
-BETTERALIGN_VERSION := v0.8.2
+GOLANGCI_LINT_VERSION := v2.15.0
+BETTERALIGN_VERSION := v0.16.1
+BUN_VERSION := 1.3.5
+
+# Lint tools live in a repo-local, gitignored .bin so each checkout runs its
+# own pinned versions and never reads or writes the shared GOPATH/bin.
+TOOLS_BIN := $(CURDIR)/.bin
+GOEXE := $(shell go env GOEXE)
+GOLANGCI_LINT := $(TOOLS_BIN)/golangci-lint$(GOEXE)
+BETTERALIGN := $(TOOLS_BIN)/betteralign$(GOEXE)
+
+# tool-version <binary>: module version recorded in the binary's build info.
+tool-version = $$(go version -m "$(1)" 2>/dev/null | awk '$$1=="mod"{print $$3}')
+
+# tool-gover <binary>: Go toolchain the binary was built with (the first line
+# of `go version -m` is "<path>: goX.Y.Z").
+tool-gover = $$(go version -m "$(1)" 2>/dev/null | awk 'NR==1{print $$2}')
+
+# ensure-tool <name> <binary> <version> <module>: reinstall on a module or
+# build-Go mismatch. The Go check matters after a go.mod bump, because
+# golangci-lint refuses to lint a module needing a newer Go than it was built with.
+define ensure-tool
+have="$(call tool-version,$(2))"; \
+gohave="$(call tool-gover,$(2))"; \
+if [ "$$have" != "$(3)" ] || [ "$$gohave" != "$$(go env GOVERSION)" ]; then \
+	echo "  Installing $(1) $(3) into $(TOOLS_BIN) (found: $${have:-none} $${gohave})..."; \
+	GOBIN="$(TOOLS_BIN)" go install $(4)@$(3) || exit 1; \
+fi
+endef
+
+# Frontend locations. WEB_DIR is the Svelte source tree; EMBED_DIST is the
+# go:embed source the binary ships. It is gitignored and regenerated at build
+# time by build-web; only a .gitkeep sentinel stays committed so a fresh
+# checkout compiles without Bun.
+WEB_DIR := web/dashboard
+EMBED_DIST := internal/app/handlers/dashboard/dist
+# Sentinel proving build-web actually populated the embed (see build-web).
+EMBED_INDEX := index.html
 
 LDFLAGS := -ldflags "\
 	-X '$(PKG).Version=$(VERSION)' \
@@ -18,15 +54,17 @@ LDFLAGS := -ldflags "\
 	-X '$(PKG).Tool=$(TOOL)' \
 	-X '$(PKG).User=$(USER)'"
 
-.PHONY: run clean build test test-verbose test-short test-race test-cover bench version install-deps check-deps vet test-script-integration test-script-sticky mock-up mock-down mock-status mock-logs test-sticky-manual test-auth-bearer test-auth-env-fatal test-auth-manual
+.PHONY: ensure-golangci-lint ensure-betteralign smoke-build-local run clean build test test-verbose test-short test-race test-cover bench version install-deps check-deps vet test-script-integration test-script-sticky test-auth-bearer test-auth-env-fatal test-auth-manual build-web install-web clean-web lint-web test-web ci-web check-fonts-web
 
-# Build the application with version info
-build:
+# Build the application with version info. Depends on build-web so the binary
+# always embeds the current frontend; this is where the "build fresh every
+# time" guarantee is enforced for plain go builds.
+build: build-web
 	@echo "Building olla $(VERSION)..."
 	@go build $(LDFLAGS) -o bin/olla .
 
-# Build release version (optimised)
-build-release:
+# Build release version (optimised). build-web first for the same reason.
+build-release: build-web
 	@echo "Building olla $(VERSION) for release..."
 	@mkdir -p bin
 	@CGO_ENABLED=0 go build $(LDFLAGS) -a -installsuffix cgo -o bin/olla$(shell go env GOEXE) .
@@ -101,12 +139,14 @@ validate-all-platforms:
 	@echo "All platforms built successfully (6 targets)"
 	@rm -f bin/olla-*
 
-# Run the application
-run:
+# Run the application. Depends on build-web so the embedded dashboard is
+# regenerated; without it the embed carries only the .gitkeep sentinel and
+# serves a 503 not-built response.
+run: build-web
 	@go run $(LDFLAGS) .
 
 # Run with debug logging
-run-debug:
+run-debug: build-web
 	@OLLA_LOG_LEVEL=debug go run $(LDFLAGS) .
 
 # Run tests
@@ -128,6 +168,13 @@ test-short:
 test-race:
 	@echo "Running tests with race detection..."
 	@go test -race -short ./...
+
+# Run tests with race detection and a coverage profile. Same test selection as
+# test-race - this only adds -coverprofile so CI can feed coverage.out to
+# Codecov without running the suite twice.
+test-race-cover:
+	@echo "Running tests with race detection and coverage..."
+	@go test -race -short -coverprofile=coverage.out ./...
 
 # Run tests with coverage
 test-cover:
@@ -176,7 +223,7 @@ version-built: build
 	@./bin/olla --version 2>/dev/null || echo "Add --version flag to main.go to see embedded version"
 
 # Clean build artifacts and logs
-clean:
+clean: clean-web
 	@rm -rf bin/ build/ dist/ logs/ coverage.out coverage.html
 
 # Download dependencies
@@ -190,11 +237,17 @@ ready-tools: fmt vet lint align
 ready: test-short test-race fmt vet lint align
 	@echo -e "\033[32mCode is ready for commit!\033[0m"
 
-# Build binaries only (no archives) to ./build directory
+# Build binaries only (no archives) to ./build directory. --output names the binary file:
+# the goreleaser before-hooks make build/ a directory, so a bare ./build/ collides with it.
 build-local:
 	@echo "Building local binaries to ./build/..."
-	@goreleaser build --snapshot --clean --single-target --output ./build/
+	@goreleaser build --snapshot --clean --single-target --output ./build/olla$(shell go env GOEXE)
 	@echo "Binary created: ./build/olla$(shell go env GOEXE)"
+
+# Prove build-local works from a clean and a pre-populated build/ (needs goreleaser and bun).
+# Deletes ./build, so it needs OLLA_SMOKE_OK=1 and belongs in a scratch worktree.
+smoke-build-local:
+	@./scripts/smoke-build-local.sh
 
 # Build full snapshot release (with archives) to ./dist directory
 build-snapshot:
@@ -208,10 +261,14 @@ ready-local: build-snapshot
 DOCKER_ARCH ?= amd64
 
 # Build Docker image without goreleaser (for local development)
-docker-build-local:
+docker-build-local: build-web
 	@echo "Building Docker image locally (without goreleaser) for $(DOCKER_ARCH)..."
 	@echo "Building olla binary to root..."
 	@CGO_ENABLED=0 GOOS=linux GOARCH=$(DOCKER_ARCH) go build $(LDFLAGS) -o olla .
+	@echo "Staging docker-flavoured config (mirrors the goreleaser before-hook)..."
+	@bash ./scripts/generate-container-config.sh
+	@mkdir -p build
+	@cp config/docker.yaml build/docker-config.yaml
 	@echo "Building Docker image..."
 	@docker build -t ghcr.io/thushan/olla:local-$(DOCKER_ARCH) .
 	@echo "Cleaning up binary..."
@@ -256,6 +313,95 @@ goreleaser-check:
 	@echo "Checking goreleaser configuration..."
 	@goreleaser check
 
+# ── Frontend (dashboard SPA) ──────────────────────────────────────────────────
+# The dashboard dist is gitignored and built fresh whenever a binary is
+# produced: build, build-release, docker-build-local, run, run-debug and dev
+# depend on build-web, and goreleaser runs build-web via its before.hooks
+# (covering build-local, build-snapshot and release). test, vet, lint, align
+# and ready stay Bun-free: a committed .gitkeep sentinel keeps //go:embed
+# non-empty so a fresh checkout compiles, and the embed handler serves a loud
+# 503 if a binary was built without the SPA.
+
+# Install frontend deps (bun install). Requires Bun 1.3.5+ (pinned above as BUN_VERSION).
+install-web:
+	@echo "Installing frontend dependencies (bun install --frozen-lockfile)..."
+	@cd $(WEB_DIR) && bun install --frozen-lockfile
+	@echo "Frontend dependencies installed."
+
+# Build the SPA. Vite's outDir points straight at the gitignored go:embed
+# source (see vite.config.js), so there is no separate rm/cp/touch copy step
+# any more. A writeBundle plugin hook in vite.config.js restores the
+# .gitkeep sentinel emptyOutDir wipes on every build.
+build-web: install-web
+	@echo "Building frontend into embed source..."
+	@cd $(WEB_DIR) && bun run build
+	@# A vite outDir that stops pointing at EMBED_DIST still exits 0, and the
+	@# binary would then embed only .gitkeep and serve a 503 dashboard - which
+	@# no Go test catches, since they run against the unbuilt sentinel. Fail
+	@# the build here rather than ship it.
+	@if [ ! -f "$(EMBED_DIST)/$(EMBED_INDEX)" ]; then \
+		echo "build-web: $(EMBED_DIST)/$(EMBED_INDEX) missing after 'bun run build' - check vite.config.js outDir; refusing to embed an empty dashboard"; \
+		exit 1; \
+	fi
+	@echo "Embed source regenerated (gitignored). Rebuild the binary to embed it."
+
+# Run svelte-check (type/syntax checks) on the SPA.
+lint-web: install-web
+	@echo "Running svelte-check..."
+	@cd $(WEB_DIR) && bun run check
+
+# Run vitest unit tests on the SPA.
+test-web: install-web
+	@echo "Running frontend tests..."
+	@cd $(WEB_DIR) && bun run test
+
+# Remove Vite's cache and the generated embed source (leaving only the
+# committed .gitkeep sentinel behind). Vite now writes straight into
+# $(EMBED_DIST) (see build-web), so there is no separate $(WEB_DIR)/dist to
+# clean any more.
+clean-web:
+	@echo "Cleaning frontend ephemeral build output..."
+	@rm -rf $(WEB_DIR)/node_modules/.cache $(WEB_DIR)/coverage
+	@rm -rf $(EMBED_DIST)/*
+	@touch $(EMBED_DIST)/.gitkeep
+	@echo "Frontend ephemeral output and embed source cleaned."
+
+# Guard against a repeat of the corrupt-font incident: a saved HTML error
+# page committed in place of a real .woff2 (wrong bytes, but a plausible
+# file size, so it passes casual review). Every .woff2 under the frontend
+# source and the built embed dist must start with the WOFF2 magic
+# (hex 774f4632 / ASCII "wOF2"), or CI fails loudly instead of shipping a
+# font that silently falls back to a system sans in every browser.
+check-fonts-web: build-web
+	@echo "Checking .woff2 files start with the WOFF2 magic bytes..."
+	@fail=0; \
+	for f in $$(find $(WEB_DIR)/src $(EMBED_DIST) -name '*.woff2' 2>/dev/null); do \
+		magic=$$(od -An -tx1 -N4 "$$f" | tr -d ' \n'); \
+		if [ "$$magic" != "774f4632" ]; then \
+			printf "\033[31m%s is not a WOFF2 file (magic: %s)\033[0m\n" "$$f" "$$magic"; \
+			fail=1; \
+		fi; \
+	done; \
+	if [ $$fail -eq 1 ]; then \
+		echo "One or more .woff2 files are corrupt or not actually fonts."; \
+		exit 1; \
+	else \
+		printf "\033[32mAll .woff2 files are genuine WOFF2.\033[0m\n"; \
+	fi
+
+# CI web gate: the SPA builds cleanly, its unit tests and type checks pass,
+# and every shipped font is a genuine WOFF2. The dist is gitignored, so there
+# is no committed-output staleness to check; a successful build-web is the
+# freshness signal. test-web, lint-web and build-web all depend on install-web,
+# so a clean checkout gets node_modules installed once (Make runs a shared
+# prerequisite only once per invocation) before any of the three run, and a
+# broken component still fails fast without waiting on the Vite build.
+# Deliberately NOT a dependency of `ready`: a fresh clone with no Bun
+# toolchain must still pass the Go gate, so these only run from `ci`/`ci-web`
+# and the GitHub Actions workflow.
+ci-web: test-web lint-web build-web check-fonts-web
+	@printf "\033[32mDashboard builds, tests, type-checks and fonts are valid.\033[0m\n"
+
 # Format code
 fmt:
 	@echo "Running go fmt..."
@@ -269,77 +415,110 @@ vet:
 	@echo "Running go vet...Done!"
 
 # Run linter
-lint:
+lint: ensure-golangci-lint
 	@echo "Running golangci-lint..."
-	@if command -v golangci-lint > /dev/null 2>&1; then \
-		INSTALLED=$$(golangci-lint --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1); \
-		if [ "$$INSTALLED" = "$(GOLANGCI_LINT_VERSION)" ]; then \
-			printf "  Version: %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
-		else \
-			printf "  Version: %s [require: %s \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(GOLANGCI_LINT_VERSION)"; \
-		fi; \
-		golangci-lint run --fix; \
-	else \
-		echo "golangci-lint not installed. Run 'make install-deps' or 'make check-deps' for more info."; \
-	fi
+	@printf "  Version: %s \033[32m(verified)\033[0m\n" "$(call tool-version,$(GOLANGCI_LINT))"
+	@"$(GOLANGCI_LINT)" run --fix
 	@echo "Running golangci-lint...Done!"
 
 # Run betteralign
-align:
+align: ensure-betteralign
 	@echo "Running better-align..."
-	@if command -v betteralign > /dev/null 2>&1; then \
-		INSTALLED=$$(go version -m "$$(go env GOPATH)/bin/betteralign$$(go env GOEXE)" 2>/dev/null | grep -E '^\s+mod' | awk '{print $$3}'); \
-		if [ "$$INSTALLED" = "$(BETTERALIGN_VERSION)" ]; then \
-			printf "  Version: %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
-		else \
-			printf "  Version: %s [require: %s \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(BETTERALIGN_VERSION)"; \
-		fi; \
-		betteralign -apply ./...; \
-	else \
-		echo "betteralign not installed. Run 'make install-deps' or 'make check-deps' for more info."; \
-	fi
+	@printf "  Version: %s \033[32m(verified)\033[0m\n" "$(call tool-version,$(BETTERALIGN))"
+	@"$(BETTERALIGN)" -apply ./...
 	@echo "Running better-align...Done!"
 
+# Run betteralign in check-only mode (no -apply). CI uses this instead of
+# align - a passing build must mean the committed code is already aligned,
+# not that this run silently patched it in a workspace nothing commits from.
+align-check: ensure-betteralign
+	@echo "Running better-align (check only)..."
+	@printf "  Version: %s \033[32m(verified)\033[0m\n" "$(call tool-version,$(BETTERALIGN))"
+	@output=$$("$(BETTERALIGN)" ./... 2>&1); status=$$?; \
+	if [ $$status -ne 0 ] || [ -n "$$output" ]; then \
+		echo "Struct alignment check failed (exit $$status):"; \
+		echo "$$output"; \
+		exit 1; \
+	fi
+	@echo "Running better-align (check only)...Done!"
+
+# Install a repo-local tool unless the binary already reports the pinned
+# version. Reading the version off the exact binary we then run means the
+# printed version and the executed version cannot diverge.
+ensure-golangci-lint:
+	@$(call ensure-tool,golangci-lint,$(GOLANGCI_LINT),$(GOLANGCI_LINT_VERSION),github.com/golangci/golangci-lint/v2/cmd/golangci-lint)
+
+ensure-betteralign:
+	@$(call ensure-tool,betteralign,$(BETTERALIGN),$(BETTERALIGN_VERSION),github.com/dkorunic/betteralign/cmd/betteralign)
+
 # Install dependencies at pinned versions
-install-deps:
+install-deps: ensure-golangci-lint ensure-betteralign
 	@echo "Installing dependencies..."
-	@echo "  Installing golangci-lint $(GOLANGCI_LINT_VERSION)..."
-	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
-	@echo "  Installing betteralign $(BETTERALIGN_VERSION)..."
-	@go install github.com/dkorunic/betteralign/cmd/betteralign@$(BETTERALIGN_VERSION)
+	@echo "Checking Bun toolchain (needed for build-web / install-web)..."
+	@if command -v bun > /dev/null 2>&1; then \
+		INSTALLED=$$(bun --version 2>/dev/null); \
+		MAJOR=$$(echo $$INSTALLED | cut -d. -f1); \
+		MINOR=$$(echo $$INSTALLED | cut -d. -f2); \
+		REQ_MAJOR=$$(echo "$(BUN_VERSION)" | cut -d. -f1); \
+		REQ_MINOR=$$(echo "$(BUN_VERSION)" | cut -d. -f2); \
+		if [ "$$MAJOR" -gt "$$REQ_MAJOR" ] || ([ "$$MAJOR" -eq "$$REQ_MAJOR" ] && [ "$$MINOR" -ge "$$REQ_MINOR" ]); then \
+			printf "  bun: %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
+		else \
+			printf "  bun: %s [require: %s+ \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(BUN_VERSION)"; \
+			echo "  Install Bun $(BUN_VERSION)+ via https://bun.sh"; \
+		fi; \
+	else \
+		printf "  bun: not installed [require: %s+ \033[31m(pinned)\033[0m]\n" "$(BUN_VERSION)"; \
+		echo "  Install Bun $(BUN_VERSION)+ via https://bun.sh"; \
+	fi
 	@echo "Dependencies installed successfully!"
 
 # Check installed tool versions against requirements
 check-deps:
 	@echo "Checking dependencies..."
-	@if command -v golangci-lint > /dev/null 2>&1; then \
-		INSTALLED=$$(golangci-lint --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1); \
-		if [ "$$INSTALLED" = "$(GOLANGCI_LINT_VERSION)" ]; then \
-			printf "  golangci-lint: %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
+	@rc=0; for t in "golangci-lint:$(GOLANGCI_LINT):$(GOLANGCI_LINT_VERSION)" "betteralign:$(BETTERALIGN):$(BETTERALIGN_VERSION)"; do \
+		name=$${t%%:*}; rest=$${t#*:}; bin=$${rest%:*}; want=$${rest##*:}; \
+		have=$$(go version -m "$$bin" 2>/dev/null | awk '$$1=="mod"{print $$3}'); \
+		if [ "$$have" = "$$want" ]; then \
+			printf "  %s: %s \033[32m(verified)\033[0m\n" "$$name" "$$have"; \
+		elif [ -z "$$have" ]; then \
+			printf "  %s: not installed [require: %s \033[31m(pinned)\033[0m] - run 'make install-deps'\n" "$$name" "$$want"; rc=1; \
 		else \
-			printf "  golangci-lint: %s [require: %s \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(GOLANGCI_LINT_VERSION)"; \
+			printf "  %s: %s [require: %s \033[31m(pinned)\033[0m] - run 'make install-deps'\n" "$$name" "$$have" "$$want"; rc=1; \
+		fi; \
+	done; \
+	if command -v bun > /dev/null 2>&1; then \
+		INSTALLED=$$(bun --version 2>/dev/null); \
+		MAJOR=$$(echo $$INSTALLED | cut -d. -f1); \
+		MINOR=$$(echo $$INSTALLED | cut -d. -f2); \
+		REQ_MAJOR=$$(echo "$(BUN_VERSION)" | cut -d. -f1); \
+		REQ_MINOR=$$(echo "$(BUN_VERSION)" | cut -d. -f2); \
+		if [ "$$MAJOR" -gt "$$REQ_MAJOR" ] || ([ "$$MAJOR" -eq "$$REQ_MAJOR" ] && [ "$$MINOR" -ge "$$REQ_MINOR" ]); then \
+			printf "  bun:          %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
+		else \
+			printf "  bun:          %s [require: %s+ \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(BUN_VERSION)"; \
 		fi \
 	else \
-		printf "  golangci-lint: not installed [require: %s \033[31m(pinned)\033[0m]\n" "$(GOLANGCI_LINT_VERSION)"; \
-	fi
-	@if command -v betteralign > /dev/null 2>&1; then \
-		INSTALLED=$$(go version -m "$$(go env GOPATH)/bin/betteralign$$(go env GOEXE)" 2>/dev/null | grep -E '^\s+mod' | awk '{print $$3}'); \
-		if [ "$$INSTALLED" = "$(BETTERALIGN_VERSION)" ]; then \
-			printf "  betteralign: %s \033[32m(verified)\033[0m\n" "$$INSTALLED"; \
-		else \
-			printf "  betteralign: %s [require: %s \033[31m(pinned)\033[0m]\n" "$$INSTALLED" "$(BETTERALIGN_VERSION)"; \
-		fi \
-	else \
-		printf "  betteralign: not installed [require: %s \033[31m(pinned)\033[0m]\n" "$(BETTERALIGN_VERSION)"; \
-	fi
+		printf "  bun:          not installed [require: %s+ \033[31m(pinned)\033[0m]\n" "$(BUN_VERSION)"; \
+	fi; \
+	exit $$rc
 
-# Development build (no optimisations)
-dev:
+# Development build (no optimisations). build-web first so the dashboard
+# embed is fresh; see run/run-debug for the same reason.
+dev: build-web
 	@echo "Building development version..."
 	@go build $(LDFLAGS) -gcflags="all=-N -l" -o bin/olla-dev .
 
-# Run full CI pipeline locally
-ci: deps fmt vet lint test-race test-cover build
+# Run full CI pipeline locally. ci-web is included here (not in `ready`) so
+# `make ci` matches what the GitHub Actions workflow gates on; ready stays
+# Bun-free for a fresh clone with no Bun toolchain. test-race-cover replaces
+# the old test-race + test-cover pair (same test-race selection, one run
+# instead of two, and it produces the coverage.out CI uploads to Codecov).
+# `test` runs alongside it (no -short) so testing.Short()-gated tests -
+# stress and slow-shutdown cases skipped under -short - execute in at least
+# one gate; race-detection on the -short-eligible suite still comes from
+# test-race-cover.
+ci: deps fmt vet lint align-check test test-race-cover build ci-web
 	@echo "CI pipeline completed successfully!"
 
 # Docker compose up with local config
@@ -364,7 +543,7 @@ test-script-sticky:
 # confirm which instance handled each response.
 #
 # Ports: mock-instance-a=9300, mock-instance-b=9301, mock-instance-c=9302
-.PHONY: mock-up mock-down mock-status mock-logs test-sticky-manual
+.PHONY: mock-up mock-down mock-status mock-logs
 
 ## mock-up: Start AIMock instances and wait until all are healthy
 mock-up:
@@ -384,12 +563,6 @@ mock-status:
 ## mock-logs: Tail logs from all three AIMock instances
 mock-logs:
 	@docker compose -f test/mock/compose.yaml logs -f
-
-## test-sticky-manual: Full end-to-end sticky session test (mock-up → olla → assert → teardown)
-## Starts AIMock, runs Olla with sticky config, executes assertion script, tears down on exit.
-test-sticky-manual:
-	@echo "Running full sticky session manual test..."
-	@bash test/scripts/sticky/run-manual.sh
 
 # ── Auth test helpers ─────────────────────────────────────────────────────────
 # These targets run the auth integration scripts that prove outbound credential
@@ -443,7 +616,8 @@ help:
 	@echo "  validate-darwin - Build and test macOS binaries (Intel + Apple Silicon)"
 	@echo "  validate-windows- Build and test Windows binaries (AMD64 + ARM64)"
 	@echo "  validate-all-platforms - Build all 6 platform combinations (local testing)"
-	@echo "  build-local     - Build binary only to ./build/ (fast, for testing)"
+	@echo "  build-local     - Build binary only to ./build/olla (fast, for testing)"
+	@echo "  smoke-build-local - Check build-local from clean and dirty build/ (OLLA_SMOKE_OK=1)"
 	@echo "  build-snapshot  - Build full release to ./dist/ (archives, checksums, etc)"
 	@echo "  docker-build    - Build Docker images locally"
 	@echo "  docker-run      - Run Docker image with local config"
@@ -463,8 +637,17 @@ help:
 	@echo "  mock-down               - Stop AIMock instances and remove volumes"
 	@echo "  mock-status             - Show AIMock container state"
 	@echo "  mock-logs               - Tail logs from all AIMock instances"
-	@echo "  test-sticky-manual      - Full sticky session end-to-end test (mock + olla + assert)"
 	@echo "  test-auth-bearer        - Bearer token injection end-to-end (no Docker needed)"
 	@echo "  test-auth-env-fatal     - Missing env var aborts startup with a clear error"
 	@echo "  test-auth-manual        - All auth integration scripts (no Docker needed)"
+	@echo ""
+	@echo "Frontend:"
+	@echo "  build-web       - Build SPA into the gitignored embed source (run by build/release)"
+	@echo "  install-web     - Install frontend deps (bun install)"
+	@echo "  clean-web       - Remove Vite output, cache, and generated embed source"
+	@echo "  lint-web        - Run svelte-check on the SPA"
+	@echo "  test-web        - Run vitest unit tests on the SPA"
+	@echo "  check-fonts-web - Fail if any .woff2 is missing the WOFF2 magic bytes"
+	@echo "  ci-web          - CI gate: vitest + svelte-check + build + font-integrity (requires Bun; run by 'make ci', not 'make ready')"
+	@echo ""
 	@echo "  help            - Show this help"

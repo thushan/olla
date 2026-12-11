@@ -10,11 +10,19 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/stretchr/testify/require"
 	"github.com/thushan/olla/internal/adapter/proxy/core"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
 	"github.com/thushan/olla/internal/logger"
-	"github.com/thushan/olla/pkg/pool"
+)
+
+// pollCeiling and pollInterval bound the require.Eventually polls in this
+// file: generous enough to absorb scheduler jitter, tight enough to keep the
+// suite fast on the happy path.
+const (
+	pollCeiling  = 5 * time.Second
+	pollInterval = 10 * time.Millisecond
 )
 
 // TestEndpointPoolCleanup_NoMemoryLeak verifies endpoint pools are cleaned up
@@ -24,18 +32,16 @@ func TestEndpointPoolCleanup_NoMemoryLeak(t *testing.T) {
 		BaseProxyComponents: &core.BaseProxyComponents{
 			Logger: createTestLogger(),
 		},
-		configuration: func() *Configuration {
-			c := &Configuration{}
-			c.MaxIdleConns = 10
-			c.MaxConnsPerHost = 5
-			c.IdleConnTimeout = 30 * time.Second
-			return c
-		}(),
 		endpointPools:   *xsync.NewMap[string, *connectionPool](),
 		circuitBreakers: *xsync.NewMap[string, *circuitBreaker](),
 		cleanupTicker:   time.NewTicker(100 * time.Millisecond), // Fast cleanup for testing
 		cleanupStop:     make(chan struct{}),
 	}
+	cfg := &Configuration{}
+	cfg.MaxIdleConns = 10
+	cfg.MaxConnsPerHost = 5
+	cfg.IdleConnTimeout = 30 * time.Second
+	s.configuration.Store(cfg)
 
 	// Start cleanup loop
 	go s.cleanupLoop()
@@ -71,17 +77,14 @@ func TestEndpointPoolCleanup_NoMemoryLeak(t *testing.T) {
 	})
 
 	// Wait for cleanup to run
-	time.Sleep(200 * time.Millisecond)
-
-	// Verify pools were cleaned up
-	poolCount = 0
-	s.endpointPools.Range(func(k string, v *connectionPool) bool {
-		poolCount++
-		return true
-	})
-	if poolCount != 0 {
-		t.Errorf("Expected 0 pools after cleanup, got %d", poolCount)
-	}
+	require.Eventually(t, func() bool {
+		count := 0
+		s.endpointPools.Range(func(k string, v *connectionPool) bool {
+			count++
+			return true
+		})
+		return count == 0
+	}, pollCeiling, pollInterval, "pools were not cleaned up")
 }
 
 // TestCircuitBreakerCleanup_NoMemoryLeak verifies circuit breakers are cleaned up
@@ -90,12 +93,12 @@ func TestCircuitBreakerCleanup_NoMemoryLeak(t *testing.T) {
 		BaseProxyComponents: &core.BaseProxyComponents{
 			Logger: createTestLogger(),
 		},
-		configuration:   &Configuration{},
 		endpointPools:   *xsync.NewMap[string, *connectionPool](),
 		circuitBreakers: *xsync.NewMap[string, *circuitBreaker](),
 		cleanupTicker:   time.NewTicker(100 * time.Millisecond),
 		cleanupStop:     make(chan struct{}),
 	}
+	s.configuration.Store(&Configuration{})
 
 	// Start cleanup loop
 	go s.cleanupLoop()
@@ -109,8 +112,8 @@ func TestCircuitBreakerCleanup_NoMemoryLeak(t *testing.T) {
 		endpoint := fmt.Sprintf("endpoint-%d", i)
 		cb := s.GetCircuitBreaker(endpoint)
 		// Set as closed with no recent failures
-		atomic.StoreInt64(&cb.state, 0)
-		atomic.StoreInt64(&cb.lastFailure, 0)
+		cb.SetOpen(false)
+		cb.SetLastFailureNanos(0)
 	}
 
 	// Verify circuit breakers were created
@@ -124,17 +127,14 @@ func TestCircuitBreakerCleanup_NoMemoryLeak(t *testing.T) {
 	}
 
 	// Wait for cleanup
-	time.Sleep(200 * time.Millisecond)
-
-	// Verify circuit breakers were cleaned up
-	cbCount = 0
-	s.circuitBreakers.Range(func(k string, v *circuitBreaker) bool {
-		cbCount++
-		return true
-	})
-	if cbCount != 0 {
-		t.Errorf("Expected 0 circuit breakers after cleanup, got %d", cbCount)
-	}
+	require.Eventually(t, func() bool {
+		count := 0
+		s.circuitBreakers.Range(func(k string, v *circuitBreaker) bool {
+			count++
+			return true
+		})
+		return count == 0
+	}, pollCeiling, pollInterval, "circuit breakers were not cleaned up")
 }
 
 // TestCleanupLoop_ExitsCleanly verifies the cleanup goroutine exits properly
@@ -150,111 +150,32 @@ func TestCleanupLoop_ExitsCleanly(t *testing.T) {
 			BaseProxyComponents: &core.BaseProxyComponents{
 				Logger: createTestLogger(),
 			},
-			configuration:   &Configuration{},
 			endpointPools:   *xsync.NewMap[string, *connectionPool](),
 			circuitBreakers: *xsync.NewMap[string, *circuitBreaker](),
 			cleanupTicker:   time.NewTicker(50 * time.Millisecond),
 			cleanupStop:     make(chan struct{}),
 		}
+		s.configuration.Store(&Configuration{})
 
 		// Start cleanup loop
 		go s.cleanupLoop()
 
-		// Let it run briefly
-		time.Sleep(100 * time.Millisecond)
+		// Confirm the loop actually started (rather than blindly sleeping and
+		// hoping) so it has genuinely been running before we stop it.
+		require.Eventually(t, func() bool {
+			return runtime.NumGoroutine() > initialGoroutines
+		}, pollCeiling, pollInterval, "cleanup goroutine did not start")
 
 		// Stop it
 		close(s.cleanupStop)
 		s.cleanupTicker.Stop()
 	}
 
-	// Give goroutines time to exit
-	time.Sleep(200 * time.Millisecond)
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-
-	// Check goroutine count
-	finalGoroutines := runtime.NumGoroutine()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 { // Allow small variance
-		t.Errorf("Goroutine leak detected: initial=%d, final=%d, leaked=%d",
-			initialGoroutines, finalGoroutines, leaked)
-	}
-}
-
-// TestRequestContextPool_Reset verifies request context is properly reset
-func TestRequestContextPool_Reset(t *testing.T) {
-	reqPool, err := pool.NewLitePool(func() *requestContext {
-		return &requestContext{}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Get a context and set fields
-	ctx := reqPool.Get()
-	ctx.requestID = "test-123"
-	ctx.startTime = time.Now()
-	ctx.endpoint = "test-endpoint"
-	ctx.targetURL = "http://example.com"
-
-	// Return to pool
-	reqPool.Put(ctx)
-
-	// Get it again - should be reset
-	ctx2 := reqPool.Get()
-	if ctx2.requestID != "" {
-		t.Errorf("requestID not reset: %s", ctx2.requestID)
-	}
-	if !ctx2.startTime.IsZero() {
-		t.Errorf("startTime not reset: %v", ctx2.startTime)
-	}
-	if ctx2.endpoint != "" {
-		t.Errorf("endpoint not reset: %s", ctx2.endpoint)
-	}
-	if ctx2.targetURL != "" {
-		t.Errorf("targetURL not reset: %s", ctx2.targetURL)
-	}
-}
-
-// TestErrorContextPool_Reset verifies error context is properly reset
-func TestErrorContextPool_Reset(t *testing.T) {
-	errorPool, err := pool.NewLitePool(func() *errorContext {
-		return &errorContext{}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Get a context and set fields
-	ctx := errorPool.Get()
-	ctx.err = errors.New("test error")
-	ctx.context = "test context"
-	ctx.duration = 5 * time.Second
-	ctx.code = 500
-	ctx.allocated = true
-
-	// Return to pool
-	errorPool.Put(ctx)
-
-	// Get it again - should be reset
-	ctx2 := errorPool.Get()
-	if ctx2.err != nil {
-		t.Errorf("err not reset: %v", ctx2.err)
-	}
-	if ctx2.context != "" {
-		t.Errorf("context not reset: %s", ctx2.context)
-	}
-	if ctx2.duration != 0 {
-		t.Errorf("duration not reset: %v", ctx2.duration)
-	}
-	if ctx2.code != 0 {
-		t.Errorf("code not reset: %d", ctx2.code)
-	}
-	if ctx2.allocated {
-		t.Errorf("allocated not reset")
-	}
+	// Wait for goroutines to exit
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine()-initialGoroutines <= 2 // allow small variance
+	}, pollCeiling, pollInterval, "goroutine leak detected after cleanup loops stopped")
 }
 
 // TestNewService_StartsCleanupGoroutine verifies cleanup goroutine starts
@@ -279,31 +200,19 @@ func TestNewService_StartsCleanupGoroutine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Give cleanup goroutine time to start
-	time.Sleep(50 * time.Millisecond)
-
 	// Check that we have one more goroutine (the cleanup loop)
-	currentGoroutines := runtime.NumGoroutine()
-	if currentGoroutines <= initialGoroutines {
-		t.Error("Cleanup goroutine not started")
-	}
+	require.Eventually(t, func() bool {
+		return runtime.NumGoroutine() > initialGoroutines
+	}, pollCeiling, pollInterval, "cleanup goroutine not started")
 
 	// Cleanup should stop the goroutine
 	service.Cleanup()
 
-	// Give time for goroutine to exit
-	time.Sleep(100 * time.Millisecond)
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-
 	// Check goroutines returned to initial count
-	finalGoroutines := runtime.NumGoroutine()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 { // Allow small variance
-		t.Errorf("Goroutine leak after Cleanup: initial=%d, final=%d, leaked=%d",
-			initialGoroutines, finalGoroutines, leaked)
-	}
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine()-initialGoroutines <= 2 // allow small variance
+	}, pollCeiling, pollInterval, "goroutine leak after Cleanup")
 }
 
 // Mock types for testing
@@ -366,6 +275,58 @@ func (m *mockStatsCollector) GetProxyStats() ports.ProxyStats                  {
 func (m *mockStatsCollector) GetEndpointStats() map[string]ports.EndpointStats { return nil }
 func (m *mockStatsCollector) GetSecurityStats() ports.SecurityStats            { return ports.SecurityStats{} }
 func (m *mockStatsCollector) GetConnectionStats() map[string]int64             { return nil }
+func (m *mockStatsCollector) GetConnectionCount(endpoint string) int64         { return 0 }
+
+// TestCleanupLoop_SurvivesTick_Panic verifies that a panic inside
+// cleanupUnusedResources does not kill the cleanupLoop goroutine. Before the
+// per-tick inner recover was added, a single panic would permanently stop cleanup.
+func TestCleanupLoop_SurvivesTick_Panic(t *testing.T) {
+	t.Parallel()
+
+	s := &Service{
+		BaseProxyComponents: &core.BaseProxyComponents{
+			Logger: createTestLogger(),
+		},
+		endpointPools:   *xsync.NewMap[string, *connectionPool](),
+		circuitBreakers: *xsync.NewMap[string, *circuitBreaker](),
+		cleanupTicker:   time.NewTicker(20 * time.Millisecond),
+		cleanupStop:     make(chan struct{}),
+	}
+	s.configuration.Store(&Configuration{})
+
+	// Insert a pool whose transport is nil — CloseIdleConnections() will panic
+	// when cleanupUnusedResources tries to close it (staleThreshold check passes
+	// because lastUsed == 0, which is always in the past).
+	s.endpointPools.Store("bad-endpoint", &connectionPool{
+		transport: nil, // nil dereference in CloseIdleConnections
+		lastUsed:  0,   // triggers cleanup immediately
+		healthy:   1,
+	})
+
+	go s.cleanupLoop()
+
+	// Wait for the first (panicking) tick to have actually run:
+	// cleanupUnusedResources deletes the map entry before calling
+	// CloseIdleConnections (the nil-transport call that panics), so its
+	// disappearance is a real signal the panicking tick fired and was
+	// recovered - not just an elapsed-time guess.
+	require.Eventually(t, func() bool {
+		_, exists := s.endpointPools.Load("bad-endpoint")
+		return !exists
+	}, pollCeiling, pollInterval, "first (panicking) tick never ran")
+
+	// Liveness probe: an alive loop is parked in its select and receives this
+	// send (then exits). A dead goroutine never receives it.
+	select {
+	case s.cleanupStop <- struct{}{}:
+		// Expected: loop survived the panic and took the stop signal.
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanupLoop did not receive stop signal; goroutine died after tick panic")
+	}
+
+	// Shut down cleanly.
+	s.Cleanup()
+}
 
 // TestCleanup_DoubleInvoke verifies that calling Cleanup twice does not panic.
 // Previously, the second call would close an already-closed channel.
@@ -376,12 +337,12 @@ func TestCleanup_DoubleInvoke(t *testing.T) {
 		BaseProxyComponents: &core.BaseProxyComponents{
 			Logger: createTestLogger(),
 		},
-		configuration:   &Configuration{},
 		endpointPools:   *xsync.NewMap[string, *connectionPool](),
 		circuitBreakers: *xsync.NewMap[string, *circuitBreaker](),
 		cleanupTicker:   time.NewTicker(time.Hour),
 		cleanupStop:     make(chan struct{}),
 	}
+	s.configuration.Store(&Configuration{})
 
 	go s.cleanupLoop()
 

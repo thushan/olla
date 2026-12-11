@@ -13,7 +13,8 @@ type StatsCollector interface {
 	RecordSecurityViolation(violation SecurityViolation)
 	RecordDiscovery(endpoint *domain.Endpoint, success bool, latency time.Duration)
 
-	// Model-specific tracking
+	// Model-specific tracking. RecordModelRequest feeds model-level stats only;
+	// the request itself is counted once, by RecordRequest.
 	RecordModelRequest(model string, endpoint *domain.Endpoint, status string, latency time.Duration, bytes int64)
 	RecordModelError(model string, endpoint *domain.Endpoint, errorType string)
 	GetModelStats() map[string]ModelStats
@@ -27,6 +28,11 @@ type StatsCollector interface {
 	GetEndpointStats() map[string]EndpointStats
 	GetSecurityStats() SecurityStats
 	GetConnectionStats() map[string]int64
+	// GetConnectionCount returns the active connection count for a single endpoint.
+	// Prefer this over GetConnectionStats() when only one endpoint's count is
+	// needed - it avoids building a map of every tracked endpoint just to read
+	// one entry, which matters on selector hot paths called once per candidate.
+	GetConnectionCount(endpoint string) int64
 }
 
 type EndpointStats struct {

@@ -41,6 +41,10 @@ func NewDiscoveryError(endpointURL, profileType, operation string, statusCode in
 	}
 }
 
+// ErrResponseTooLarge marks a model listing that exceeded MaxResponseSize. It is
+// matched with errors.Is so retry logic need not parse the message.
+var ErrResponseTooLarge = errors.New("model response too large")
+
 // ProfileNotFoundError indicates no suitable profile was found for an endpoint
 type ProfileNotFoundError struct {
 	ProfileType string
@@ -81,9 +85,12 @@ func (e *NetworkError) Unwrap() error {
 
 // GetUserFriendlyMessage gives a concise, user-friendly error message from discovery errors
 func GetUserFriendlyMessage(err error) string {
-	var discErr *DiscoveryError
-	if errors.As(err, &discErr) {
-		if discErr.StatusCode > 0 {
+	if _, ok := errors.AsType[*ParseError](err); ok {
+		return "invalid response format"
+	}
+
+	if discErr, ok := errors.AsType[*DiscoveryError](err); ok {
+		if discErr.StatusCode > 0 && discErr.StatusCode != 200 {
 			switch {
 			case discErr.StatusCode >= 400 && discErr.StatusCode < 500:
 				return fmt.Sprintf("endpoint configuration issue (HTTP %d)", discErr.StatusCode)
@@ -92,6 +99,10 @@ func GetUserFriendlyMessage(err error) string {
 			default:
 				return fmt.Sprintf("HTTP error (%d)", discErr.StatusCode)
 			}
+		}
+
+		if discErr.Operation == "read_response" {
+			return "failed to read model response"
 		}
 
 		// common network issues
@@ -110,14 +121,8 @@ func GetUserFriendlyMessage(err error) string {
 		}
 	}
 
-	var networkErr *NetworkError
-	if errors.As(err, &networkErr) {
+	if _, ok := errors.AsType[*NetworkError](err); ok {
 		return "network connection failed"
-	}
-
-	var parseErr *ParseError
-	if errors.As(err, &parseErr) {
-		return "invalid response format"
 	}
 
 	return "discovery failed"
@@ -128,20 +133,17 @@ func IsRecoverable(err error) bool {
 	// we may want to improve this as we discover more recoverable errors
 	// but abstracting it here means we can change it in one place
 
-	// can't really recover from wrong format etc
-	var parseError *ParseError
-	if errors.As(err, &parseError) {
-		return false
-	}
-
-	// hopefully recoverable?
-	var networkError *NetworkError
-	if errors.As(err, &networkError) {
+	// A backend upgrade or a transient response can repair a format mismatch.
+	if _, ok := errors.AsType[*ParseError](err); ok {
 		return true
 	}
 
-	var discErr *DiscoveryError
-	if errors.As(err, &discErr) {
+	// hopefully recoverable?
+	if _, ok := errors.AsType[*NetworkError](err); ok {
+		return true
+	}
+
+	if discErr, ok := errors.AsType[*DiscoveryError](err); ok {
 		// HTTP 4xx errors are non-recoverable (wrong endpoint, auth, etc.)
 		if discErr.StatusCode >= 400 && discErr.StatusCode < 500 {
 			return false

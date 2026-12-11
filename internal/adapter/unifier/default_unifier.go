@@ -3,6 +3,8 @@ package unifier
 import (
 	"context"
 	"fmt"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/thushan/olla/internal/core/domain"
@@ -10,7 +12,7 @@ import (
 )
 
 type Model struct {
-	Metadata      map[string]interface{}
+	Metadata      map[string]any
 	ID            string
 	Name          string
 	Family        string
@@ -35,13 +37,33 @@ type DefaultUnifier struct {
 	extractor      *ModelExtractor
 	stats          DeduplicationStats
 	staleThreshold time.Duration
+	// statsMu guards stats: UnifyModels writes it while GetStats (the status
+	// endpoints) reads it from other goroutines.
+	statsMu sync.Mutex
 }
 
 func NewDefaultUnifier() ports.ModelUnifier {
+	return NewDefaultUnifierWithConfig(DefaultConfig())
+}
+
+// NewDefaultUnifierWithConfig builds a DefaultUnifier honouring the supplied
+// cleanup interval and model TTL. Zero values fall back to the package defaults,
+// so a partially-populated config is safe to pass. This is what lets the
+// model_registry.unification.cleanup_interval / stale_threshold config actually
+// take effect rather than being silently ignored.
+func NewDefaultUnifierWithConfig(config Config) ports.ModelUnifier {
+	cleanupInterval := config.CleanupInterval
+	if cleanupInterval <= 0 {
+		cleanupInterval = 5 * time.Minute
+	}
+	staleThreshold := config.ModelTTL
+	if staleThreshold <= 0 {
+		staleThreshold = 24 * time.Hour
+	}
 	return &DefaultUnifier{
-		store:          NewCatalogStore(5 * time.Minute),
+		store:          NewCatalogStore(cleanupInterval),
 		extractor:      NewModelExtractor(),
-		staleThreshold: 24 * time.Hour,
+		staleThreshold: staleThreshold,
 	}
 }
 
@@ -86,11 +108,13 @@ func (u *DefaultUnifier) UnifyModels(ctx context.Context, models []*domain.Model
 	}
 
 	u.store.SetEndpointModels(endpointURL, newModelIDs)
+	u.statsMu.Lock()
 	u.stats.TotalModels = u.store.Size()
 	u.stats.UnifiedModels = len(processedModels)
 	u.stats.LastUpdated = time.Now()
+	u.statsMu.Unlock()
 
-	// Store returns deep copies to prevent races if caller modifies the models
+	// Results are the store's live immutable pointers; callers must not modify them
 	result := make([]*domain.UnifiedModel, 0, len(processedModels))
 	for _, model := range processedModels {
 		if modelCopy, found := u.store.GetModel(model.ID); found {
@@ -109,17 +133,21 @@ func (u *DefaultUnifier) processModel(modelInfo *domain.ModelInfo, endpoint *dom
 		if existingModels, found := u.store.ResolveByDigest(model.Digest); found && len(existingModels) > 0 {
 			existing := existingModels[0]
 			u.mergeModel(existing, model, endpoint)
+			u.statsMu.Lock()
 			u.stats.DigestMatches++
+			u.statsMu.Unlock()
 			updated, _ := u.store.GetModel(existing.ID)
 			return updated
 		}
 	}
 
 	// Fall back to name matching if no digest
-	if existing, found := u.store.ResolveByName(model.Name); found {
+	if existing, found := u.store.ResolveExactName(model.Name); found {
 		if u.canMergeByName(existing, model) {
 			u.mergeModel(existing, model, endpoint)
+			u.statsMu.Lock()
 			u.stats.NameMatches++
+			u.statsMu.Unlock()
 			updated, _ := u.store.GetModel(existing.ID)
 			return updated
 		}
@@ -166,6 +194,7 @@ func (u *DefaultUnifier) createUnifiedModel(model *Model, endpoint *domain.Endpo
 		WithURL(endpoint.GetURLString()).
 		WithName(endpoint.Name).
 		WithNativeName(model.Name).
+		WithPlatform(platform).
 		WithState(state).
 		WithDiskSize(model.Size).
 		Build()
@@ -200,7 +229,9 @@ func (u *DefaultUnifier) mergeModel(unified *domain.UnifiedModel, model *Model, 
 		return
 	}
 
-	// Safe to modify - store returns deep copies
+	// The store hands out its live, immutable pointer to lock-free readers, so
+	// mutate a private clone and publish it with putOwned.
+	unified = unified.Clone()
 
 	endpointURL := endpoint.GetURLString()
 
@@ -225,6 +256,7 @@ func (u *DefaultUnifier) mergeModel(unified *domain.UnifiedModel, model *Model, 
 			WithURL(endpointURL).
 			WithName(endpoint.Name).
 			WithNativeName(model.Name).
+			WithPlatform(platform).
 			WithState(state).
 			WithDiskSize(model.Size).
 			Build()
@@ -271,7 +303,12 @@ func (u *DefaultUnifier) mergeModel(unified *domain.UnifiedModel, model *Model, 
 
 	u.mergeMetadata(unified, model)
 	unified.LastSeen = time.Now()
-	u.store.PutModel(unified)
+	u.store.putOwned(unified)
+}
+
+// publishModel stores a caller-owned replacement for a catalogue record.
+func (u *DefaultUnifier) publishModel(model *domain.UnifiedModel) {
+	u.store.putOwned(model)
 }
 
 func (u *DefaultUnifier) canMergeByName(existing *domain.UnifiedModel, newModel *Model) bool {
@@ -288,7 +325,7 @@ func (u *DefaultUnifier) canMergeByName(existing *domain.UnifiedModel, newModel 
 
 func (u *DefaultUnifier) mergeMetadata(unified *domain.UnifiedModel, model *Model) {
 	if unified.Metadata == nil {
-		unified.Metadata = make(map[string]interface{})
+		unified.Metadata = make(map[string]any)
 	}
 	if model.Digest != "" {
 		unified.Metadata["digest"] = model.Digest
@@ -313,16 +350,16 @@ func (u *DefaultUnifier) mergeMetadata(unified *domain.UnifiedModel, model *Mode
 
 func (u *DefaultUnifier) mergeCapabilities(existing, newCaps []string) []string {
 	capSet := make(map[string]bool)
-	for _, cap := range existing {
-		capSet[cap] = true
+	for _, capName := range existing {
+		capSet[capName] = true
 	}
-	for _, cap := range newCaps {
-		capSet[cap] = true
+	for _, capName := range newCaps {
+		capSet[capName] = true
 	}
 
 	merged := make([]string, 0, len(capSet))
-	for cap := range capSet {
-		merged = append(merged, cap)
+	for capName := range capSet {
+		merged = append(merged, capName)
 	}
 	return merged
 }
@@ -333,7 +370,8 @@ func (u *DefaultUnifier) removeModelFromEndpoint(modelID, endpointURL string) {
 		return
 	}
 
-	// GetModel returns a deep copy
+	// GetModel returns the live immutable pointer: clone before editing
+	model = model.Clone()
 	newSources := make([]domain.SourceEndpoint, 0, len(model.SourceEndpoints))
 	for _, source := range model.SourceEndpoints {
 		if source.EndpointURL != endpointURL {
@@ -350,7 +388,7 @@ func (u *DefaultUnifier) removeModelFromEndpoint(modelID, endpointURL string) {
 			totalSize += source.DiskSize
 		}
 		model.DiskSize = totalSize
-		u.store.PutModel(model)
+		u.store.putOwned(model)
 	}
 }
 
@@ -359,7 +397,7 @@ func (u *DefaultUnifier) convertModelInfoToModel(info *domain.ModelInfo) *Model 
 		ID:       info.Name,
 		Name:     info.Name,
 		Size:     info.Size,
-		Metadata: make(map[string]interface{}),
+		Metadata: make(map[string]any),
 	}
 
 	if info.Details != nil {
@@ -418,6 +456,14 @@ func (u *DefaultUnifier) applyModelDetails(model *Model, details *domain.ModelDe
 	if details.Recipe != nil {
 		model.Metadata["recipe"] = *details.Recipe
 	}
+	if len(details.Capabilities) > 0 {
+		// inferCapabilitiesFromMetadata reads declared capabilities as []interface{}
+		declared := make([]any, len(details.Capabilities))
+		for i, c := range details.Capabilities {
+			declared[i] = c
+		}
+		model.Metadata["capabilities"] = declared
+	}
 }
 
 // applyModelInfo transfers top-level ModelInfo fields to Model metadata
@@ -470,17 +516,17 @@ func (u *DefaultUnifier) GetAliases(ctx context.Context, unifiedID string) ([]st
 	return aliases, nil
 }
 
-func (u *DefaultUnifier) RegisterCustomRule(platformType string, rule ports.UnificationRule) error {
-	return nil
-}
-
 func (u *DefaultUnifier) GetStats() domain.UnificationStats {
+	u.statsMu.Lock()
+	st := u.stats
+	u.statsMu.Unlock()
+
 	return domain.UnificationStats{
-		TotalUnified:       int64(u.stats.UnifiedModels),
+		TotalUnified:       int64(st.UnifiedModels),
 		TotalErrors:        0,
-		CacheHits:          int64(u.stats.DigestMatches + u.stats.NameMatches),
-		CacheMisses:        int64(u.stats.TotalModels - u.stats.DigestMatches - u.stats.NameMatches),
-		LastUnificationAt:  u.stats.LastUpdated,
+		CacheHits:          int64(st.DigestMatches + st.NameMatches),
+		CacheMisses:        int64(st.TotalModels - st.DigestMatches - st.NameMatches),
+		LastUnificationAt:  st.LastUpdated,
 		AverageUnifyTimeMs: 0,
 	}
 }
@@ -507,62 +553,76 @@ func (u *DefaultUnifier) MergeUnifiedModels(ctx context.Context, models []*domai
 		MaxContextLength: models[0].MaxContextLength,
 		DiskSize:         0,
 		LastSeen:         models[0].LastSeen,
-		Metadata:         make(map[string]interface{}),
+		Metadata:         make(map[string]any),
 	}
 
-	sourceMap := make(map[string]domain.SourceEndpoint)
-	aliasMap := make(map[string]domain.AliasEntry)
-	capSet := make(map[string]bool)
+	// Ordered slices with index maps, not ranged maps: listings emit the first
+	// alias as the model id, so merge order has to be stable between runs.
+	sourceIdx := make(map[string]int)
+	aliasIdx := make(map[string]int)
+	capSeen := make(map[string]bool)
 
 	for _, model := range models {
-		for _, source := range model.SourceEndpoints {
-			key := source.EndpointURL
-			if existing, exists := sourceMap[key]; exists {
-				if source.LastSeen.After(existing.LastSeen) {
-					sourceMap[key] = source
-				}
-			} else {
-				sourceMap[key] = source
+		mergeSources(merged, sourceIdx, model.SourceEndpoints)
+		mergeAliases(merged, aliasIdx, model.Aliases)
+
+		for _, capName := range model.Capabilities {
+			if !capSeen[capName] {
+				capSeen[capName] = true
+				merged.Capabilities = append(merged.Capabilities, capName)
 			}
-		}
-
-		for _, alias := range model.Aliases {
-			aliasMap[alias.Name] = alias
-		}
-
-		for _, cap := range model.Capabilities {
-			capSet[cap] = true
 		}
 
 		if model.LastSeen.After(merged.LastSeen) {
 			merged.LastSeen = model.LastSeen
 		}
 
-		for k, v := range model.Metadata {
-			merged.Metadata[k] = v
-		}
+		maps.Copy(merged.Metadata, model.Metadata)
 	}
 
-	totalDiskSize := int64(0)
-	for _, source := range sourceMap {
-		merged.SourceEndpoints = append(merged.SourceEndpoints, source)
-		totalDiskSize += source.DiskSize
-	}
-	merged.DiskSize = totalDiskSize
-
-	for _, alias := range aliasMap {
-		merged.Aliases = append(merged.Aliases, alias)
+	for _, source := range merged.SourceEndpoints {
+		merged.DiskSize += source.DiskSize
 	}
 
-	for cap := range capSet {
-		merged.Capabilities = append(merged.Capabilities, cap)
+	// the alias matching the unified id leads, so the id a listing emits is the
+	// model's own rather than whichever platform name merged in
+	if at, ok := aliasIdx[merged.ID]; ok && at > 0 {
+		lead := merged.Aliases[at]
+		copy(merged.Aliases[1:at+1], merged.Aliases[:at])
+		merged.Aliases[0] = lead
 	}
 
 	return merged, nil
 }
 
+func mergeSources(merged *domain.UnifiedModel, idx map[string]int, sources []domain.SourceEndpoint) {
+	for _, source := range sources {
+		if at, exists := idx[source.EndpointURL]; exists {
+			if source.LastSeen.After(merged.SourceEndpoints[at].LastSeen) {
+				merged.SourceEndpoints[at] = source
+			}
+			continue
+		}
+		idx[source.EndpointURL] = len(merged.SourceEndpoints)
+		merged.SourceEndpoints = append(merged.SourceEndpoints, source)
+	}
+}
+
+func mergeAliases(merged *domain.UnifiedModel, idx map[string]int, aliases []domain.AliasEntry) {
+	for _, alias := range aliases {
+		if at, exists := idx[alias.Name]; exists {
+			merged.Aliases[at] = alias
+			continue
+		}
+		idx[alias.Name] = len(merged.Aliases)
+		merged.Aliases = append(merged.Aliases, alias)
+	}
+}
+
 func (u *DefaultUnifier) Clear(ctx context.Context) error {
-	u.store = NewCatalogStore(5 * time.Minute)
+	u.store.Reset()
+	u.statsMu.Lock()
 	u.stats = DeduplicationStats{}
+	u.statsMu.Unlock()
 	return nil
 }

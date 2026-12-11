@@ -108,6 +108,17 @@ curl http://localhost:40114/olla/ollama/api/tags
 curl http://localhost:40114/olla/ollama/v1/models
 ```
 
+### 4. See Your Herd
+
+Open [http://localhost:40114/internal/ui/](http://localhost:40114/internal/ui/) for the embedded
+[read-only dashboard](../configuration/dashboard.md) - fleet health, per-endpoint latency and the
+discovered model inventory. Release binaries and the Docker image ship it with no extra setup; a
+`go install` binary embeds only a placeholder and serves a `503` there instead, unless you run
+`make build-web` first (see [Installation](installation.md)).
+
+[![Admin dashboard showing fleet overview](../assets/images/dashboard/overview-light.png#only-light)](../configuration/dashboard.md)
+[![Admin dashboard showing fleet overview](../assets/images/dashboard/overview-dark.png#only-dark)](../configuration/dashboard.md)
+
 ## Example Requests
 
 ### Chat Completion (OpenAI-compatible)
@@ -189,7 +200,7 @@ discovery:
       # Low priority OpenAI-compatible fallback (e.g. a self-hosted LiteLLM gateway)
       - url: "http://litellm:4000"
         name: "litellm-fallback"
-        type: "openai-compatible"  # or "openai" — both are accepted aliases
+        type: "openai-compatible"  # or "openai" - both are accepted aliases
         priority: 10
 ```
 
@@ -273,7 +284,7 @@ server:
 
 ### Next Steps
 
-- [Backend Integrations](../integrations/overview.md) - Connect Ollama, LM Studio, llama.cpp, vLLM, SGLang, Lemonade SDK, LiteLLM
+- [Backend Integrations](../integrations/overview.md) - Connect Ollama, LM Studio, llama.cpp, vLLM, SGLang, Lemonade SDK, LiteLLM, oMLX, Rapid-MLX
 - [Architecture Overview](../development/architecture.md) - Deep dive into Olla's design
 - [Development Guide](../development/contributing.md) - Contribute to Olla
 

@@ -22,6 +22,7 @@ These profiles control:
 - `lemonade.yaml` - Lemonade SDK local LLM serving platform with AMD Ryzen AI support
 - `vllm.yaml` - vLLM high-performance inference server
 - `sglang.yaml` - SGLang high-performance inference server
+- `text-embeddings-inference.yaml` - Hugging Face Text Embeddings Inference (TEI) server for embedding, classification and reranker models (single model per instance, discovered via `/info`; all native endpoints such as `/embed`, `/rerank`, `/predict` and `/info` are forwarded verbatim to the backend)
 - `anthropic.yaml` - Anthropic Claude API
 - `openai-compatible.yaml` - OpenAI-compatible API generic profile (also accepts `type: "openai"` as an alias)
 
@@ -77,7 +78,7 @@ api:
 # Platform characteristics
 characteristics:
   timeout: 2m                    # Request timeout
-  max_concurrent_requests: 5     # Concurrent request limit
+  max_concurrent_requests: 5     # Metadata only, not enforced by Olla
   default_priority: 50           # Default endpoint priority (0-100)
   streaming_support: true        # Supports streaming responses
 
@@ -138,7 +139,7 @@ To customise an existing profile:
 
 ### Characteristics Section
 - `timeout`: Maximum time to wait for responses
-- `max_concurrent_requests`: How many requests can be processed simultaneously
+- `max_concurrent_requests`: How many requests the platform can process simultaneously. Not currently enforced: Olla reads it as metadata and does not queue or reject requests against it. The backend's own concurrency settings are what limit parallelism today
 - `default_priority`: Priority for load balancing (higher = preferred)
 - `streaming_support`: Whether the platform supports streaming responses
 
@@ -155,7 +156,7 @@ Used for auto-detecting platform types:
 
 ### Request Section
 - `model_field_paths`: JSON paths to find model name in requests
-- `response_format`: Which parser to use (ollama, lmstudio, vllm, sglang, lemonade, openai)
+- `response_format`: Which parser to use (ollama, lmstudio, vllm, sglang, lemonade, text-embeddings-inference, openai)
 - `parsing_rules`: How to parse different request types
 
 ## Examples
@@ -184,7 +185,7 @@ api:
 
 characteristics:
   timeout: 2m
-  max_concurrent_requests: 100  # vLLM handles high concurrency well
+  max_concurrent_requests: 100  # vLLM handles high concurrency well (metadata only, not enforced)
   default_priority: 80
   streaming_support: true
 

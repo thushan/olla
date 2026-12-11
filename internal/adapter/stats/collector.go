@@ -21,7 +21,8 @@ package stats
 */
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,15 @@ const (
 	MaxTrackedEndpoints = 50
 	EndpointTTL         = 1 * time.Hour
 	CleanupInterval     = 5 * time.Minute
+
+	// MaxUniqueRateLimitedIPs caps the in-memory set of rate-limited client IPs.
+	// Under an active flood attack the map would otherwise grow without bound.
+	// At cap, new entries are refused until the periodic age-eviction frees space.
+	MaxUniqueRateLimitedIPs = 10_000
+
+	// ipCleanupInterval is how often the age-based eviction scan runs. Keeping
+	// it off the per-violation hot path avoids an O(N) scan under high load.
+	ipCleanupInterval = 5 * time.Minute
 )
 
 type Collector struct {
@@ -66,8 +76,16 @@ type Collector struct {
 
 	rateLimitViolations *xsync.Counter
 	sizeLimitViolations *xsync.Counter
-	lastCleanup         int64
-	securityMu          sync.RWMutex
+
+	// Global latency bounds across all endpoints, CAS-updated the same way as
+	// endpointData's per-endpoint bounds (see updateLatencyBounds). minLatency
+	// starts at -1 as an "unset" sentinel since 0 is a valid observed latency.
+	minLatency atomic.Int64
+	maxLatency atomic.Int64
+
+	lastCleanup   atomic.Int64
+	lastIPCleanup atomic.Int64 // tracks when the age-eviction scan last ran
+	securityMu    sync.RWMutex
 
 	cleanupMu sync.Mutex
 }
@@ -80,10 +98,10 @@ type endpointData struct {
 	totalLatency       *xsync.Counter
 	name               string
 	url                string
-	activeConnections  int64 // Still using atomic for decrement operations
-	minLatency         int64 // Keep atomic for CAS operations
-	maxLatency         int64 // Keep atomic for CAS operations
-	lastUsed           int64 // Keep atomic for timestamp
+	activeConnections  atomic.Int64
+	minLatency         atomic.Int64
+	maxLatency         atomic.Int64
+	lastUsed           atomic.Int64
 }
 
 func NewCollector(logger logger.StyledLogger) *Collector {
@@ -96,11 +114,18 @@ func NewCollectorWithConfig(logger logger.StyledLogger, modelConfig *ModelCollec
 		modelConfig = DefaultModelCollectorConfig()
 	}
 
-	return &Collector{
-		uniqueRateLimitedIPs: make(map[string]int64),
+	uniqueIPs := make(map[string]int64)
+	endpoints := xsync.NewMap[string, *endpointData]()
+	// Sampled exactly where the base's composite literal sampled it: after the
+	// map allocations, before the sub-collector constructors.
+	now := time.Now().UnixNano()
+	// atomic.Int64 cannot carry a non-zero value in a composite literal, so
+	// the sentinel and the cleanup watermark are stored after the literal,
+	// still before c is published to callers.
+	c := &Collector{
+		uniqueRateLimitedIPs: uniqueIPs,
 		logger:               logger,
-		endpoints:            xsync.NewMap[string, *endpointData](),
-		lastCleanup:          time.Now().UnixNano(),
+		endpoints:            endpoints,
 		modelCollector:       NewModelCollectorWithConfig(modelConfig),
 		translatorCollector:  NewTranslatorCollector(),
 		totalRequests:        xsync.NewCounter(),
@@ -110,6 +135,9 @@ func NewCollectorWithConfig(logger logger.StyledLogger, modelConfig *ModelCollec
 		rateLimitViolations:  xsync.NewCounter(),
 		sizeLimitViolations:  xsync.NewCounter(),
 	}
+	c.lastCleanup.Store(now)
+	c.minLatency.Store(-1)
+	return c
 }
 
 func (c *Collector) RecordRequest(endpoint *domain.Endpoint, status string, latency time.Duration, bytes int64) {
@@ -123,6 +151,7 @@ func (c *Collector) RecordRequest(endpoint *domain.Endpoint, status string, late
 		// Update total latency only for successful requests
 		// realised in TestCollector_RecordRequest
 		c.totalLatency.Add(latencyMs)
+		c.updateGlobalLatencyBounds(latencyMs)
 	} else {
 		c.failedRequests.Inc()
 	}
@@ -139,15 +168,12 @@ func (c *Collector) RecordConnection(endpoint *domain.Endpoint, delta int) {
 	data := c.getOrInitEndpoint(endpoint, now)
 
 	if delta > 0 {
-		atomic.AddInt64(&data.activeConnections, int64(delta))
+		data.activeConnections.Add(int64(delta))
 	} else if delta < 0 {
 		for {
-			current := atomic.LoadInt64(&data.activeConnections)
-			newVal := current + int64(delta)
-			if newVal < 0 {
-				newVal = 0
-			}
-			if atomic.CompareAndSwapInt64(&data.activeConnections, current, newVal) {
+			current := data.activeConnections.Load()
+			newVal := max(current+int64(delta), 0)
+			if data.activeConnections.CompareAndSwap(current, newVal) {
 				break
 			}
 		}
@@ -177,13 +203,43 @@ func (c *Collector) GetProxyStats() ports.ProxyStats {
 		avgLatency = totalLatency / successful
 	}
 
+	minLatency := c.minLatency.Load()
+	if minLatency == -1 {
+		minLatency = 0
+	}
+
 	return ports.ProxyStats{
 		TotalRequests:      total,
 		SuccessfulRequests: successful,
 		FailedRequests:     failed,
 		AverageLatency:     avgLatency,
-		MinLatency:         0, // Not implemented yet
-		MaxLatency:         0, // Not implemented yet
+		MinLatency:         minLatency,
+		MaxLatency:         c.maxLatency.Load(),
+	}
+}
+
+// updateGlobalLatencyBounds is the global-across-all-endpoints equivalent of
+// updateLatencyBounds, feeding GetProxyStats' MinLatency/MaxLatency.
+func (c *Collector) updateGlobalLatencyBounds(latencyMs int64) {
+	for {
+		minLatency := c.minLatency.Load()
+		if minLatency == -1 || latencyMs < minLatency {
+			if c.minLatency.CompareAndSwap(minLatency, latencyMs) {
+				break
+			}
+		} else {
+			break
+		}
+	}
+	for {
+		maxLatency := c.maxLatency.Load()
+		if latencyMs > maxLatency {
+			if c.maxLatency.CompareAndSwap(maxLatency, latencyMs) {
+				break
+			}
+		} else {
+			break
+		}
 	}
 }
 
@@ -205,7 +261,7 @@ func (c *Collector) GetEndpointStats() map[string]ports.EndpointStats {
 			successRate = float64(successful) / float64(total) * 100
 		}
 
-		minLatency := atomic.LoadInt64(&data.minLatency)
+		minLatency := data.minLatency.Load()
 		if minLatency == -1 {
 			minLatency = 0
 		}
@@ -213,15 +269,15 @@ func (c *Collector) GetEndpointStats() map[string]ports.EndpointStats {
 		stats[url] = ports.EndpointStats{
 			Name:               data.name,
 			URL:                data.url,
-			ActiveConnections:  atomic.LoadInt64(&data.activeConnections),
+			ActiveConnections:  data.activeConnections.Load(),
 			TotalRequests:      total,
 			SuccessfulRequests: successful,
 			FailedRequests:     failed,
 			TotalBytes:         data.totalBytes.Value(),
 			AverageLatency:     avgLatency,
 			MinLatency:         minLatency,
-			MaxLatency:         atomic.LoadInt64(&data.maxLatency),
-			LastUsedNano:       atomic.LoadInt64(&data.lastUsed),
+			MaxLatency:         data.maxLatency.Load(),
+			LastUsedNano:       data.lastUsed.Load(),
 			SuccessRate:        successRate,
 		}
 		return true
@@ -246,11 +302,23 @@ func (c *Collector) GetConnectionStats() map[string]int64 {
 	stats := make(map[string]int64)
 
 	c.endpoints.Range(func(url string, data *endpointData) bool {
-		stats[url] = atomic.LoadInt64(&data.activeConnections)
+		stats[url] = data.activeConnections.Load()
 		return true
 	})
 
 	return stats
+}
+
+// GetConnectionCount returns the active connection count for a single endpoint,
+// keyed the same way as GetConnectionStats (endpoint URL string). Returns 0 for
+// an endpoint that has never recorded a connection, matching GetConnectionStats'
+// implicit-zero behaviour for missing keys.
+func (c *Collector) GetConnectionCount(endpoint string) int64 {
+	data, ok := c.endpoints.Load(endpoint)
+	if !ok {
+		return 0
+	}
+	return data.activeConnections.Load()
 }
 
 func (c *Collector) RecordSecurityViolation(violation ports.SecurityViolation) {
@@ -265,16 +333,47 @@ func (c *Collector) RecordSecurityViolation(violation ports.SecurityViolation) {
 
 func (c *Collector) recordRateLimitedIP(clientIP string) {
 	now := time.Now().UnixNano()
+
+	// Age-eviction scan runs at most once per ipCleanupInterval, not on every
+	// violation. The pre-check outside the lock avoids contention when the
+	// interval has not yet elapsed (the common case under a flood).
+	lastClean := c.lastIPCleanup.Load()
+	if now-lastClean >= int64(ipCleanupInterval) {
+		c.cleanupOldRateLimitedIPs(now)
+	}
+
+	c.securityMu.Lock()
+	// Refuse new entries once the hard cap is reached. At cap, the periodic
+	// eviction will free space for the next cleanup cycle.
+	if len(c.uniqueRateLimitedIPs) < MaxUniqueRateLimitedIPs {
+		c.uniqueRateLimitedIPs[clientIP] = now
+	}
+	c.securityMu.Unlock()
+}
+
+// cleanupOldRateLimitedIPs removes IPs whose last-seen timestamp is older than
+// one hour. Uses a double-checked lock to avoid redundant scans when multiple
+// goroutines arrive at the interval boundary concurrently.
+func (c *Collector) cleanupOldRateLimitedIPs(now int64) {
+	c.cleanupMu.Lock()
+	defer c.cleanupMu.Unlock()
+
+	// Second check after acquiring the cleanup lock.
+	if now-c.lastIPCleanup.Load() < int64(ipCleanupInterval) {
+		return
+	}
+
 	cutoff := now - int64(time.Hour)
 
 	c.securityMu.Lock()
-	c.uniqueRateLimitedIPs[clientIP] = now
 	for ip, ts := range c.uniqueRateLimitedIPs {
 		if ts < cutoff {
 			delete(c.uniqueRateLimitedIPs, ip)
 		}
 	}
 	c.securityMu.Unlock()
+
+	c.lastIPCleanup.Store(now)
 }
 
 func (c *Collector) updateEndpointStats(endpoint *domain.Endpoint, status string, latencyMs, bytes int64, now int64) {
@@ -282,7 +381,7 @@ func (c *Collector) updateEndpointStats(endpoint *domain.Endpoint, status string
 
 	data.totalRequests.Inc()
 	data.totalBytes.Add(bytes)
-	atomic.StoreInt64(&data.lastUsed, now)
+	data.lastUsed.Store(now)
 
 	if status == StatusSuccess {
 		data.successfulRequests.Inc()
@@ -295,9 +394,9 @@ func (c *Collector) updateEndpointStats(endpoint *domain.Endpoint, status string
 
 func (c *Collector) updateLatencyBounds(data *endpointData, latencyMs int64) {
 	for {
-		minLatency := atomic.LoadInt64(&data.minLatency)
+		minLatency := data.minLatency.Load()
 		if minLatency == -1 || latencyMs < minLatency {
-			if atomic.CompareAndSwapInt64(&data.minLatency, minLatency, latencyMs) {
+			if data.minLatency.CompareAndSwap(minLatency, latencyMs) {
 				break
 			}
 		} else {
@@ -305,9 +404,9 @@ func (c *Collector) updateLatencyBounds(data *endpointData, latencyMs int64) {
 		}
 	}
 	for {
-		maxLatency := atomic.LoadInt64(&data.maxLatency)
+		maxLatency := data.maxLatency.Load()
 		if latencyMs > maxLatency {
-			if atomic.CompareAndSwapInt64(&data.maxLatency, maxLatency, latencyMs) {
+			if data.maxLatency.CompareAndSwap(maxLatency, latencyMs) {
 				break
 			}
 		} else {
@@ -319,17 +418,22 @@ func (c *Collector) updateLatencyBounds(data *endpointData, latencyMs int64) {
 func (c *Collector) getOrInitEndpoint(endpoint *domain.Endpoint, now int64) *endpointData {
 	key := endpoint.URLString
 	data, _ := c.endpoints.LoadOrCompute(key, func() (newValue *endpointData, cancel bool) {
-		return &endpointData{
+		d := &endpointData{
 			url:                key,
 			name:               endpoint.Name,
-			lastUsed:           now,
-			minLatency:         -1,
 			totalRequests:      xsync.NewCounter(),
 			successfulRequests: xsync.NewCounter(),
 			failedRequests:     xsync.NewCounter(),
 			totalBytes:         xsync.NewCounter(),
 			totalLatency:       xsync.NewCounter(),
-		}, false
+		}
+		// Set inside the creation callback, before the entry is published:
+		// a zero lastUsed would let TTL cleanup evict an endpoint whose first
+		// update was connection-only, and minLatency needs the -1 sentinel
+		// because 0 is a valid observed latency.
+		d.lastUsed.Store(now)
+		d.minLatency.Store(-1)
+		return d, false
 	})
 	return data
 }
@@ -338,12 +442,12 @@ func (c *Collector) tryCleanup(now int64) {
 	c.cleanupMu.Lock()
 	defer c.cleanupMu.Unlock()
 
-	if now-atomic.LoadInt64(&c.lastCleanup) < int64(CleanupInterval) {
+	if now-c.lastCleanup.Load() < int64(CleanupInterval) {
 		return
 	}
 
 	c.cleanup(now)
-	atomic.StoreInt64(&c.lastCleanup, now)
+	c.lastCleanup.Store(now)
 }
 
 func (c *Collector) cleanup(now int64) {
@@ -353,7 +457,7 @@ func (c *Collector) cleanup(now int64) {
 
 	c.endpoints.Range(func(url string, data *endpointData) bool {
 		count++
-		if atomic.LoadInt64(&data.lastUsed) < cutoff {
+		if data.lastUsed.Load() < cutoff {
 			toRemove = append(toRemove, url)
 		}
 		return true
@@ -370,11 +474,11 @@ func (c *Collector) cleanup(now int64) {
 		}
 		var ages []endpointAge
 		c.endpoints.Range(func(url string, data *endpointData) bool {
-			ages = append(ages, endpointAge{url, atomic.LoadInt64(&data.lastUsed)})
+			ages = append(ages, endpointAge{url, data.lastUsed.Load()})
 			return true
 		})
-		sort.Slice(ages, func(i, j int) bool {
-			return ages[i].time < ages[j].time
+		slices.SortFunc(ages, func(a, b endpointAge) int {
+			return cmp.Compare(a.time, b.time)
 		})
 		remove := len(ages) - MaxTrackedEndpoints + 100
 		for i := 0; i < remove && i < len(ages); i++ {
@@ -386,9 +490,10 @@ func (c *Collector) cleanup(now int64) {
 
 // Model-specific tracking methods
 
+// RecordModelRequest records model-level stats only. Callers record the request
+// itself through RecordRequest; doing it here as well counted every modelled
+// request twice in the proxy and per-endpoint totals.
 func (c *Collector) RecordModelRequest(model string, endpoint *domain.Endpoint, status string, latency time.Duration, bytes int64) {
-	// Record in both regular stats and model-specific stats
-	c.RecordRequest(endpoint, status, latency, bytes)
 	c.modelCollector.RecordModelRequest(model, endpoint, status, latency, bytes)
 }
 

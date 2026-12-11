@@ -37,7 +37,7 @@ func (s *Service) ProxyRequestToEndpointsWithRetry(ctx context.Context, w http.R
 		} else {
 			rlog.Error("no healthy endpoints available")
 		}
-		s.RecordFailure(ctx, nil, time.Since(stats.StartTime), common.ErrNoHealthyEndpoints)
+		s.RecordFailure(ctx, nil, stats.Model, time.Since(stats.StartTime), common.ErrNoHealthyEndpoints)
 		return common.ErrNoHealthyEndpoints
 	}
 
@@ -75,9 +75,12 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 
 	proxyReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL.String(), r.Body)
 	if err != nil {
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), err)
+		s.RecordFailure(ctx, endpoint, core.ResolvedModelName(ctx, endpoint, stats.Model), time.Since(stats.StartTime), err)
 		return fmt.Errorf("failed to create proxy request: %w", err)
 	}
+	// NewRequest only sets GetBody for stdlib reader types; without it the
+	// transport cannot replay a POST it failed to write on a stale connection.
+	proxyReq.GetBody = r.GetBody
 
 	rlog.Debug("created proxy request")
 
@@ -85,28 +88,48 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	core.CopyHeaders(proxyReq, r, endpoint)
 	stats.HeaderProcessingMs = time.Since(headerStart).Milliseconds()
 
-	// Add model header if available
-	if model, ok := ctx.Value(constants.ContextModelKey).(string); ok && model != "" {
+	// Add model header if available. The translation layer sets
+	// ContextModelKey to the model it resolved (handler_translation.go),
+	// which supersedes both the raw request and the alias map for the rest
+	// of this function - recompute the resolved-for-stats name below from
+	// this updated stats.Model, not the value captured before this point.
+	if model, ok := constants.GetModel(ctx); ok && model != "" {
 		proxyReq.Header.Set(constants.HeaderXModel, model)
 		stats.Model = model
 	}
+
+	// The model actually dispatched to this endpoint: the alias map's
+	// per-endpoint entry if this was an alias-resolved request, otherwise
+	// stats.Model unchanged (which may itself already be the translation
+	// layer's resolved name from the ContextModelKey check above). Used for
+	// every RecordSuccess/RecordFailure below so /internal/stats/models
+	// aggregates under the backend model name, not the client-facing alias.
+	resolvedModel := core.ResolvedModelName(ctx, endpoint, stats.Model)
 
 	// We mark the request processing as complete here
 	stats.RequestProcessingMs = time.Since(stats.StartTime).Milliseconds()
 
 	rlog.Debug("making round-trip request", "target", targetURL.String())
 	backendStart := time.Now()
+	proxyReq, reuse := core.TraceConnReuse(proxyReq)
 	resp, err := s.transport.RoundTrip(proxyReq)
 	stats.BackendResponseMs = time.Since(backendStart).Milliseconds()
 
 	if err != nil {
+		err = reuse.Classify(err)
+		// A client cancel says nothing about the backend: no error stats.
+		// Classify before MakeUserFriendlyError wraps err.
+		if core.IsClientAbort(ctx, err) {
+			rlog.Debug("client aborted before first byte", "error", err)
+			return common.MakeUserFriendlyError(err, time.Since(stats.StartTime), "backend", s.configuration.GetResponseTimeout())
+		}
 		// Suppress error logging for connection failures handled by retry logic
 		if core.IsConnectionError(err) {
 			rlog.Debug("round-trip connection failed", "error", err)
 		} else {
 			rlog.Error("round-trip failed", "error", err)
 		}
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), err)
+		s.RecordFailure(ctx, endpoint, resolvedModel, time.Since(stats.StartTime), err)
 		duration := time.Since(stats.StartTime)
 		return common.MakeUserFriendlyError(err, duration, "backend", s.configuration.GetResponseTimeout())
 	}
@@ -127,7 +150,11 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	streamStart := time.Now()
 	stats.FirstDataMs = time.Since(stats.StartTime).Milliseconds()
 
-	buffer := s.bufferPool.Get()
+	buffer, poolErr := s.bufferPool.Get()
+	if poolErr != nil {
+		s.RecordFailure(ctx, endpoint, resolvedModel, time.Since(stats.StartTime), poolErr)
+		return fmt.Errorf("sherpa: stream buffer unavailable: %w", poolErr)
+	}
 	defer s.bufferPool.Put(buffer)
 
 	// Separate client and upstream contexts for proper cancellation handling
@@ -143,26 +170,35 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	stats.TotalBytes = bytesWritten
 
 	if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
+		if core.IsClientAbort(ctx, streamErr) {
+			rlog.Debug("client aborted during streaming", "error", streamErr)
+			return common.MakeUserFriendlyError(streamErr, time.Since(stats.StartTime), "streaming", s.configuration.GetResponseTimeout())
+		}
 		rlog.Error("streaming failed", "error", streamErr)
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), streamErr)
+		s.RecordFailure(ctx, endpoint, resolvedModel, time.Since(stats.StartTime), streamErr)
 		return common.MakeUserFriendlyError(streamErr, time.Since(stats.StartTime), "streaming", s.configuration.GetResponseTimeout())
 	}
 
-	// We've successfully written the response
+	// The response is relayed whatever its status, but a backend 5xx is still a
+	// failed request as far as the stats are concerned.
 	duration := time.Since(stats.StartTime)
-	s.RecordSuccess(endpoint, duration.Milliseconds(), int64(bytesWritten))
+	if resp.StatusCode >= http.StatusInternalServerError {
+		s.RecordUpstreamError(ctx, endpoint, resolvedModel, resp.StatusCode, duration, int64(bytesWritten))
+	} else {
+		s.RecordSuccess(endpoint, resolvedModel, duration.Milliseconds(), int64(bytesWritten))
 
-	s.PublishEvent(core.ProxyEvent{
-		Type:      core.EventTypeProxySuccess,
-		RequestID: stats.RequestID,
-		Endpoint:  endpoint.Name,
-		Duration:  duration,
-		Metadata: core.ProxyEventMetadata{
-			BytesSent:  int64(bytesWritten),
-			StatusCode: resp.StatusCode,
-			Model:      stats.Model,
-		},
-	})
+		s.PublishEvent(core.ProxyEvent{
+			Type:      core.EventTypeProxySuccess,
+			RequestID: stats.RequestID,
+			Endpoint:  endpoint.Name,
+			Duration:  duration,
+			Metadata: core.ProxyEventMetadata{
+				BytesSent:  int64(bytesWritten),
+				StatusCode: resp.StatusCode,
+				Model:      stats.Model,
+			},
+		})
+	}
 
 	// Stats update
 	stats.EndTime = time.Now()
@@ -173,7 +209,7 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	core.ExtractProviderMetrics(ctx, s.MetricsExtractor, lastChunk, endpoint, stats, rlog, "Sherpa")
 
 	// Log detailed completion metrics at Debug level
-	logFields := []interface{}{
+	logFields := []any{
 		"endpoint", endpoint.Name,
 		"latency_ms", stats.Latency,
 		"processing_ms", stats.RequestProcessingMs,

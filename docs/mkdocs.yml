@@ -58,6 +58,18 @@ extra_css:
   - stylesheets/extra.css
   - stylesheets/nightowl.css
 
+copyright: >
+  Olla is an open-source project by <a href="https://tensorfoundry.io" target="_blank" rel="noopener">TensorFoundry</a>
+
+extra:
+  social:
+    - icon: fontawesome/solid/globe
+      link: https://tensorfoundry.io
+      name: TensorFoundry
+    - icon: fontawesome/brands/github
+      link: https://github.com/thushan/olla
+      name: Olla on GitHub
+
 markdown_extensions:
   - abbr
   - admonition
@@ -115,6 +127,7 @@ nav:
       - FAQ: faq.md
       - Notes: notes/overview.md
       - Usage: usage.md
+      - Release Notes: about/release-notes.md
       - About: about.md
       - Compare:
         - Overview: compare/overview.md
@@ -143,6 +156,7 @@ nav:
           - Provider Metrics: concepts/provider-metrics.md
   - Configuration:
       - Overview: configuration/overview.md
+      - Admin Dashboard: configuration/dashboard.md
       - Endpoint Auth: configuration/endpoint-auth.md
       - Remote Backends (Experimental): configuration/endpoint-auth-remote.md
       - Filters: configuration/filters.md
@@ -152,6 +166,7 @@ nav:
           - Overview: configuration/practices/overview.md
           - Configuration: configuration/practices/configuration.md
           - Security: configuration/practices/security.md
+          - Rate Limits: configuration/practices/rate-limits.md
           - Performance: configuration/practices/performance.md
           - Monitoring: configuration/practices/monitoring.md
   - Integrations:
@@ -167,12 +182,17 @@ nav:
             - LiteLLM: integrations/backend/litellm.md
             - llama.cpp: integrations/backend/llamacpp.md
             - Docker Model Runner: integrations/backend/docker-model-runner.md
+            - oMLX: integrations/backend/omlx.md
+            - Rapid-MLX: integrations/backend/rapid-mlx.md
+            - Text Embeddings Inference: integrations/backend/text-embeddings-inference.md
         - Frontends:
             - OpenWebUI + Ollama: integrations/frontend/openwebui.md
             - OpenWebUI + OpenAI: integrations/frontend/openwebui-openai.md
+        - Agents:
             - Claude Code: integrations/frontend/claude-code.md
             - OpenCode: integrations/frontend/opencode.md
             - Crush CLI: integrations/frontend/crush-cli.md
+            - Hermes Agent: integrations/frontend/hermes-agent.md
         - API Translation:
             - Anthropic: integrations/api-translation/anthropic.md
   - Development:
@@ -183,6 +203,7 @@ nav:
       - Circuit Breaker: development/circuit-breaker.md
       - Contributing: development/contributing.md
       - Testing: development/testing.md
+      - Validation Harness: development/validation.md
       - Benchmarking: development/benchmarking.md
       - Notes:
           - Anthropic Inspector: notes/anthropic-inspector.md
@@ -201,6 +222,9 @@ nav:
           - LiteLLM: api-reference/litellm.md
           - llama.cpp: api-reference/llamacpp.md
           - Docker Model Runner: api-reference/docker-model-runner.md
+          - oMLX: api-reference/omlx.md
+          - Rapid-MLX: api-reference/rapid-mlx.md
           - OpenAI: api-reference/openai.md
+          - Text Embeddings Inference: api-reference/text-embeddings-inference.md
       - Translated APIs:
           - Anthropic Messages: api-reference/anthropic.md

@@ -161,8 +161,8 @@ func extractClientIP(r *http.Request) string {
 	// Check X-Forwarded-For header
 	if xff := r.Header.Get(constants.HeaderXForwardedFor); xff != "" {
 		// Take the first IP in the comma-separated list
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
+		if before, _, ok := strings.Cut(xff, ","); ok {
+			return strings.TrimSpace(before)
 		}
 		return strings.TrimSpace(xff)
 	}
@@ -221,7 +221,14 @@ func CopyResponseHeaders(dst http.Header, src http.Header, endpoint *domain.Endp
 	}
 
 	for key, values := range src {
-		if _, blocked := deny[http.CanonicalHeaderKey(key)]; blocked {
+		canonical := http.CanonicalHeaderKey(key)
+		if _, blocked := deny[canonical]; blocked {
+			continue
+		}
+		// Strip any X-Olla-* header the backend tries to inject. Olla is the sole
+		// authority for these headers; a spoofed value from a compromised backend
+		// would confuse clients relying on them for routing or session affinity.
+		if strings.HasPrefix(canonical, constants.HeaderXOllaPrefix) {
 			continue
 		}
 		for _, v := range values {
@@ -235,7 +242,7 @@ func CopyResponseHeaders(dst http.Header, src http.Header, endpoint *domain.Endp
 // by the handler layer after the balancer's Select fills it. Must be called before
 // w.WriteHeader() — calling it afterwards is a no-op on a committed response.
 func SetStickySessionHeaders(w http.ResponseWriter, r *http.Request) {
-	outcome, _ := r.Context().Value(constants.ContextStickyOutcomeKey).(*domain.StickyOutcome)
+	outcome, _ := constants.GetStickyOutcome(r.Context())
 	if outcome == nil {
 		return
 	}

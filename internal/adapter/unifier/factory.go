@@ -27,6 +27,11 @@ func NewFactory(log logger.StyledLogger) *Factory {
 		logger:   log,
 	}
 
+	// Force the model unification config to load now, at startup, rather than
+	// lazily on first inference request - a broken models.yaml should show up
+	// in the boot logs, not silently degrade unification quality later.
+	LogConfigStatus(log)
+
 	// Register default unifier
 	factory.Register(DefaultUnifierType, func(l logger.StyledLogger) ports.ModelUnifier {
 		return NewDefaultUnifier()
@@ -78,7 +83,7 @@ func (f *Factory) CreateWithConfig(name string, config Config) (ports.ModelUnifi
 	case LifecycleUnifierType:
 		return NewLifecycleUnifier(config, f.logger), nil
 	case DefaultUnifierType:
-		return NewDefaultUnifier(), nil
+		return NewDefaultUnifierWithConfig(config), nil
 	default:
 		return f.Create(name)
 	}

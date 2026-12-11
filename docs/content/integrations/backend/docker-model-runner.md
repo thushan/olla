@@ -78,7 +78,7 @@ keywords: [Docker Model Runner, DMR, Olla proxy, Docker Desktop, LLM inference, 
 </table>
 
 !!! note "Lazy Model Loading"
-    Docker Model Runner loads models into memory on the first inference request, not at startup. The `/engines/v1/models` endpoint returns `200` with an empty `data` array when no models have been pulled yet — this is normal and does not indicate an unhealthy endpoint.
+    Docker Model Runner loads models into memory on the first inference request, not at startup. The `/engines/v1/models` endpoint returns `200` with an empty `data` array when no models have been pulled yet. This is normal and does not indicate an unhealthy endpoint.
 
 ## Configuration
 
@@ -167,10 +167,10 @@ api:
 
 **Key details**:
 
-- Token counting (`/anthropic/v1/messages/count_tokens`): Supported
-- Passthrough mode is automatic — no client-side configuration needed
+- Native token counting metadata (`/anthropic/v1/messages/count_tokens`): Supported by the DMR profile. Olla's public `/olla/anthropic/v1/messages/count_tokens` endpoint currently uses local translator estimation rather than proxying DMR's native endpoint.
+- Passthrough mode is automatic, no client-side configuration needed
 - Responses include `X-Olla-Mode: passthrough` header when passthrough is active
-- Falls back to translation mode if passthrough conditions are not met
+- Falls back to translation mode if passthrough conditions are not met. Translated requests are sent to `/engines/v1/chat/completions`, the path the profile declares, so Docker Desktop builds without the root `/v1/*` alias work too
 
 For more information, see [API Translation](../../concepts/api-translation.md#passthrough-mode) and [Anthropic API Reference](../../api-reference/anthropic.md).
 
@@ -352,7 +352,7 @@ DMR does not load models into memory until the first inference request. This mea
 
 - The `/engines/v1/models` endpoint returns an empty `data` array until at least one model has been used
 - The first request after startup (or after a model is idle) may have higher latency
-- Olla treats an empty model list as a healthy state for DMR endpoints — this does not trigger circuit breaker logic
+- Olla treats an empty model list as a healthy state for DMR endpoints, so this does not trigger circuit breaker logic
 
 ### Supported Platforms
 
@@ -434,9 +434,9 @@ routing:
 characteristics:
   timeout: 10m
 
-# Adjust concurrency for your hardware
+# Adjust concurrency for your hardware (metadata only, Olla does not enforce it)
 resources:
-  concurrency_limits:
+  concurrency_limits:  # metadata only, not enforced
     - min_memory_gb: 30
       max_concurrent: 1   # Reduce for constrained hardware
     - min_memory_gb: 8
@@ -541,16 +541,18 @@ resources:
 If you have both DMR and other backends (e.g., Ollama), set priority to route requests appropriately:
 
 ```yaml
-endpoints:
-  - url: "http://localhost:12434"
-    name: "dmr-local"
-    type: "docker-model-runner"
-    priority: 95   # High priority — local, built-in
+discovery:
+  static:
+    endpoints:
+      - url: "http://localhost:12434"
+        name: "dmr-local"
+        type: "docker-model-runner"
+        priority: 95   # High priority, local, built-in
 
-  - url: "http://localhost:11434"
-    name: "ollama-local"
-    type: "ollama"
-    priority: 80   # Lower priority — fallback
+      - url: "http://localhost:11434"
+        name: "ollama-local"
+        type: "ollama"
+        priority: 80   # Lower priority, fallback
 ```
 
 ## Integration with Tools
@@ -618,3 +620,7 @@ print(message.content[0].text)
 - [Model Unification](../../concepts/model-unification.md) - Understand model management across backends
 - [Load Balancing](../../concepts/load-balancing.md) - Route across multiple DMR instances
 - [API Translation](../../concepts/api-translation.md) - Use Anthropic-compatible clients with DMR
+
+## Further Reading
+
+- TensorFoundry's [LLM Inference Servers Compared](https://tensorfoundry.io/blog/llm-inference-servers-compared) - covers Docker Model Runner in its "Also in the field" section; the head-to-head comparison table is vLLM, SGLang, llama.cpp and Ollama

@@ -6,6 +6,12 @@ import (
 	"github.com/thushan/olla/internal/core/domain"
 )
 
+// OpenAI-style "object" discriminators shared by every converter.
+const (
+	objectList  = "list"
+	objectModel = "model"
+)
+
 // Known AI model organisations for owner detection
 // Package-level to avoid allocations on every call
 // TODO: Move to TaxonomyService + Files
@@ -42,6 +48,17 @@ func (b *BaseConverter) FindProviderAlias(model *domain.UnifiedModel) (string, b
 	return "", false
 }
 
+// FindNativeName looks up the provider-native model name from aliases, or ""
+// when none is set. Each converter used to carry its own one-line wrapper
+// around FindProviderAlias for this (findVLLMNativeName, findLlamaCppNativeName,
+// etc.) - all identical, just discarding the found bool.
+func (b *BaseConverter) FindNativeName(model *domain.UnifiedModel) string {
+	if alias, found := b.FindProviderAlias(model); found {
+		return alias
+	}
+	return ""
+}
+
 // FindProviderEndpoint finds the provider-specific endpoint for a unified model
 func (b *BaseConverter) FindProviderEndpoint(model *domain.UnifiedModel, providerName string) *domain.SourceEndpoint {
 	for i := range model.SourceEndpoints {
@@ -54,7 +71,7 @@ func (b *BaseConverter) FindProviderEndpoint(model *domain.UnifiedModel, provide
 }
 
 // ExtractMetadataString safely extracts a string value from metadata
-func (b *BaseConverter) ExtractMetadataString(metadata map[string]interface{}, key string) string {
+func (b *BaseConverter) ExtractMetadataString(metadata map[string]any, key string) string {
 	if val, ok := metadata[key].(string); ok {
 		return val
 	}
@@ -62,7 +79,7 @@ func (b *BaseConverter) ExtractMetadataString(metadata map[string]interface{}, k
 }
 
 // ExtractMetadataInt safely extracts an int value from metadata
-func (b *BaseConverter) ExtractMetadataInt(metadata map[string]interface{}, key string) int {
+func (b *BaseConverter) ExtractMetadataInt(metadata map[string]any, key string) int {
 	if val, ok := metadata[key].(int); ok {
 		return val
 	}
@@ -73,7 +90,7 @@ func (b *BaseConverter) ExtractMetadataInt(metadata map[string]interface{}, key 
 }
 
 // ExtractMetadataBool safely extracts a bool value from metadata
-func (b *BaseConverter) ExtractMetadataBool(metadata map[string]interface{}, key string) bool {
+func (b *BaseConverter) ExtractMetadataBool(metadata map[string]any, key string) bool {
 	if val, ok := metadata[key].(bool); ok {
 		return val
 	}
@@ -103,8 +120,8 @@ func (b *BaseConverter) HasCapability(capabilities []string, capability string) 
 
 // DetermineModelType determines the model type based on capabilities and metadata
 func (b *BaseConverter) DetermineModelType(model *domain.UnifiedModel, defaultType string) string {
-	// Check metadata first
-	if modelType := b.ExtractMetadataString(model.Metadata, "type"); modelType != "" {
+	// Check metadata first; the specific kind beats the generic "model" marker
+	if modelType := domain.ModelKindFromMetadata(model.Metadata); modelType != "" {
 		return modelType
 	}
 
@@ -115,8 +132,32 @@ func (b *BaseConverter) DetermineModelType(model *domain.UnifiedModel, defaultTy
 	if b.HasCapability(model.Capabilities, "embedding") || b.HasCapability(model.Capabilities, "embeddings") {
 		return "embeddings"
 	}
+	// backends that report no kind (vLLM) get rerank and classification from
+	// the model name, so the capability is all there is to type them by
+	if b.HasCapability(model.Capabilities, "rerank") {
+		return "reranker"
+	}
+	if b.HasCapability(model.Capabilities, "classification") {
+		return "classifier"
+	}
 
 	return defaultType
+}
+
+// ModelKind is the model kind (llm, vlm, embeddings, reranker, classifier) the
+// API reports for a unified model. A model whose backend names no kind and
+// whose capabilities say nothing else but text generation is an llm; anything
+// else unclassifiable reports "" so the field is omitted rather than guessed.
+func ModelKind(model *domain.UnifiedModel) string {
+	base := NewBaseConverter("")
+	if kind := base.DetermineModelType(model, ""); kind != "" {
+		return kind
+	}
+	if base.HasCapability(model.Capabilities, "text-generation") || base.HasCapability(model.Capabilities, "chat") ||
+		base.HasCapability(model.Capabilities, "completion") {
+		return "llm"
+	}
+	return ""
 }
 
 // ConversionHelper groups all helper methods for use in concrete converters

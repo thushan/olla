@@ -39,11 +39,14 @@ var (
 		"llamacpp",
 		"lmdeploy",
 		"lm_studio",
+		"omlx",
+		"rapid-mlx",
 		"sglang",
 		"vllm",
 		"vllm-mlx",
 		"openai_compatible",
 		"docker-model-runner",
+		"text-embeddings-inference",
 	}
 	ExperimentalCapabilities = []string{
 		"translation_anthropic",
@@ -70,13 +73,13 @@ func PrintVersionInfo(extendedInfo bool, vlog *log.Logger) {
 
 	if extendedInfo {
 		b.WriteString("\n")
-		b.WriteString(fmt.Sprintf(" Commit: %s\n", Commit))
-		b.WriteString(fmt.Sprintf("  Built: %s\n", Date))
-		b.WriteString(fmt.Sprintf("  Using: %s\n", Tool))
-		b.WriteString(fmt.Sprintf("   With: %s\n", Runtime))
-		b.WriteString(fmt.Sprintf("    For: %s\n", runtime.GOOS))
-		b.WriteString(fmt.Sprintf("     On: %s\n", runtime.GOARCH))
-		b.WriteString(fmt.Sprintf("     By: %s\n", User))
+		fmt.Fprintf(&b, " Commit: %s\n", Commit)
+		fmt.Fprintf(&b, "  Built: %s\n", Date)
+		fmt.Fprintf(&b, "  Using: %s\n", Tool)
+		fmt.Fprintf(&b, "   With: %s\n", Runtime)
+		fmt.Fprintf(&b, "    For: %s\n", runtime.GOOS)
+		fmt.Fprintf(&b, "     On: %s\n", runtime.GOARCH)
+		fmt.Fprintf(&b, "     By: %s\n", User)
 	}
 
 	vlog.Println(b.String())
@@ -109,10 +112,7 @@ func formatAsciiBanner() string {
 	githubTextLen := len(GithubHomeText)
 	versionLen := len(version)
 
-	bufferSpace := availableSpace - githubTextLen - versionLen
-	if bufferSpace < 1 {
-		bufferSpace = 1
-	}
+	bufferSpace := max(availableSpace-githubTextLen-versionLen, 1)
 
 	b.WriteString(theme.ColourSplash(`╔─────────────────────────────────────────────────────╗
 │                                      ⠀⠀⣀⣀⠀⠀⠀⠀⠀⣀⣀⠀⠀  │

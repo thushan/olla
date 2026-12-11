@@ -2,12 +2,13 @@ package inspector
 
 import (
 	"bytes"
-	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestBodyInspector_Inspect(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -78,11 +79,12 @@ func TestBodyInspector_Inspect(t *testing.T) {
 			expectedModel: "",
 		},
 		{
-			name:           "Non-JSON content type",
-			body:           `{"model": "gpt-4"}`,
-			contentType:    "text/plain",
-			expectedModel:  "",
-			skipInspection: true,
+			// the body decides, not the header: fetch() and curl -d send JSON as text/plain
+			// and form-urlencoded
+			name:          "JSON body with text/plain content type",
+			body:          `{"model": "gpt-4"}`,
+			contentType:   "text/plain",
+			expectedModel: "gpt-4",
 		},
 		{
 			name:          "Invalid JSON",
@@ -140,7 +142,7 @@ func TestBodyInspector_Inspect(t *testing.T) {
 }
 
 func TestBodyInspector_LargeBody(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -182,7 +184,7 @@ func TestBodyInspector_LargeBody(t *testing.T) {
 // base64 image payloads) in a request body exceeding MaxBodySize.
 // This is the field-order case that the fixed 64 KB prefix approach would silently miss.
 func TestBodyInspector_LargeBodyModelAfterMessages(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -218,7 +220,7 @@ func TestBodyInspector_LargeBodyModelAfterMessages(t *testing.T) {
 }
 
 func TestBodyInspector_NoBody(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -262,7 +264,7 @@ func TestBodyInspector_NoBody(t *testing.T) {
 }
 
 func TestBodyInspector_BufferPoolReuse(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -291,7 +293,7 @@ func TestBodyInspector_BufferPoolReuse(t *testing.T) {
 }
 
 func TestBodyInspector_CapabilityDetection(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(t, err)
@@ -558,7 +560,7 @@ func TestBodyInspector_CapabilityDetection(t *testing.T) {
 }
 
 func BenchmarkBodyInspector_Inspect(b *testing.B) {
-	ctx := context.Background()
+	ctx := b.Context()
 	logCfg := &logger.Config{Level: "error", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(b, err)
@@ -589,7 +591,7 @@ func BenchmarkBodyInspector_Inspect(b *testing.B) {
 }
 
 func BenchmarkBodyInspector_LargeBody(b *testing.B) {
-	ctx := context.Background()
+	ctx := b.Context()
 	logCfg := &logger.Config{Level: "error", PrettyLogs: false}
 	log, _, err := logger.New(logCfg)
 	require.NoError(b, err)
@@ -653,3 +655,392 @@ func (m *mockStyledLogger) InfoWithContext(msg string, endpoint string, ctx logg
 func (m *mockStyledLogger) WarnWithContext(msg string, endpoint string, ctx logger.LogContext)  {}
 func (m *mockStyledLogger) ErrorWithContext(msg string, endpoint string, ctx logger.LogContext) {}
 func (m *mockStyledLogger) InfoConfigChange(oldName, newName string)                            {}
+
+// The path inspector runs first and may already have set what the path implies;
+// a body that detects its own capabilities must not erase them. For rerank and
+// classification the path is the stronger signal: their bodies carry `input`,
+// which the body detector reads as embeddings, and no model does both.
+func TestBodyInspector_PathCapabilitiesVersusBody(t *testing.T) {
+	t.Parallel()
+
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	inspector, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name           string
+		prior          *domain.ModelCapabilities
+		body           string
+		wantRerank     bool
+		wantClassify   bool
+		wantEmbeddings bool
+		wantFunctions  bool
+	}{
+		{"rerank path beats body input", &domain.ModelCapabilities{Rerank: true}, `{"input":"hello"}`, true, false, false, false},
+		{"classification path beats body input", &domain.ModelCapabilities{Classification: true}, `{"input":"hello"}`, false, true, false, false},
+		{"rerank path still merges function calling", &domain.ModelCapabilities{Rerank: true}, `{"input":"hello","tools":[{"type":"function"}]}`, true, false, false, true},
+		{"embed path keeps embeddings", &domain.ModelCapabilities{Embeddings: true}, `{"input":"hello"}`, false, false, true, false},
+		{"embed path merges function calling", &domain.ModelCapabilities{Embeddings: true}, `{"tools":[{"type":"function"}]}`, false, false, true, true},
+		{"no path capability uses body embeddings", nil, `{"input":"hello"}`, false, false, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			reqProfile := domain.NewRequestProfile("/x")
+			reqProfile.ModelCapabilities = tt.prior
+
+			req, err := http.NewRequest(http.MethodPost, "/x", strings.NewReader(tt.body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			require.NoError(t, inspector.Inspect(t.Context(), req, reqProfile))
+
+			require.NotNil(t, reqProfile.ModelCapabilities)
+			assert.Equal(t, tt.wantRerank, reqProfile.ModelCapabilities.Rerank, "rerank")
+			assert.Equal(t, tt.wantClassify, reqProfile.ModelCapabilities.Classification, "classification")
+			assert.Equal(t, tt.wantEmbeddings, reqProfile.ModelCapabilities.Embeddings, "embeddings")
+			assert.Equal(t, tt.wantFunctions, reqProfile.ModelCapabilities.FunctionCalling, "function calling")
+		})
+	}
+}
+
+func TestBodyInspector_BodyDecidesNotContentType(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	styledLog := &mockStyledLogger{underlying: log}
+
+	const embedBody = `{"model":"nomic-embed-text","input":"hi"}`
+	bigPad := strings.Repeat("A", MaxBodySize+1000)
+	lateModelBig := `{"messages":[{"content":"` + bigPad + `"}],"model":"late-model"}`
+	earlyModelBig := `{"model":"early-model","messages":[{"content":"` + bigPad + `"}]}`
+
+	tests := []struct {
+		name         string
+		body         string
+		contentType  string
+		encoding     string
+		unknownLen   bool
+		wantModel    string
+		wantEmbed    bool
+		wantUntouch  bool // body must not be interpreted at all
+		skipCapCheck bool
+	}{
+		{name: "form-urlencoded (curl default)", body: embedBody, contentType: "application/x-www-form-urlencoded", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "text/plain", body: embedBody, contentType: "text/plain", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "text/plain charset", body: embedBody, contentType: "text/plain;charset=UTF-8", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "vnd.api+json", body: embedBody, contentType: "application/vnd.api+json", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "ld+json", body: embedBody, contentType: "application/ld+json", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "x-ndjson", body: embedBody, contentType: "application/x-ndjson", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "octet-stream", body: embedBody, contentType: "application/octet-stream", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "missing header", body: embedBody, contentType: "", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "uppercase JSON", body: embedBody, contentType: "APPLICATION/JSON", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "json with charset", body: embedBody, contentType: "application/json; charset=utf-8", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "leading whitespace", body: "  \r\n\t" + embedBody, contentType: "text/plain", wantModel: "nomic-embed-text", wantEmbed: true},
+
+		{name: "multipart with model field", body: "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n--b--\r\n", contentType: "multipart/form-data; boundary=b", wantUntouch: true},
+		{name: "multipart even if body looks like JSON", body: embedBody, contentType: "multipart/form-data; boundary=b", wantUntouch: true},
+		{name: "gzip body", body: "\x1f\x8b\x08\x00binary", contentType: "application/json", encoding: "gzip", wantUntouch: true},
+		{name: "encoded header on JSON-looking body", body: embedBody, contentType: "application/json", encoding: "gzip", wantUntouch: true},
+		{name: "identity encoding is no encoding", body: embedBody, contentType: "application/json", encoding: "identity", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "identity encoding, padded and mixed case", body: embedBody, contentType: "application/json", encoding: "  Identity ", wantModel: "nomic-embed-text", wantEmbed: true},
+		{name: "br body", body: embedBody, contentType: "application/json", encoding: "br", wantUntouch: true},
+		{name: "encoding list with identity is still encoded", body: embedBody, contentType: "application/json", encoding: "gzip, identity", wantUntouch: true},
+		{name: "real form body", body: "model=nomic-embed-text&input=hi", contentType: "application/x-www-form-urlencoded", wantUntouch: true},
+		{name: "binary body", body: "\x00\x01\x02model\xff", contentType: "application/octet-stream", wantUntouch: true},
+		{name: "array body", body: `[{"model":"x"}]`, contentType: "application/json", wantUntouch: true},
+		{name: "whitespace only", body: "   \n  ", contentType: "text/plain", wantUntouch: true},
+
+		{name: "large body, early model, text/plain", body: earlyModelBig, contentType: "text/plain", wantModel: "early-model", skipCapCheck: true},
+		{name: "large body, late model, form-urlencoded", body: lateModelBig, contentType: "application/x-www-form-urlencoded", wantModel: "late-model", skipCapCheck: true},
+		{name: "small chunked body keeps capability detection", body: embedBody, contentType: "text/plain", unknownLen: true, wantModel: "nomic-embed-text", wantEmbed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			bi, err := NewBodyInspector(styledLog)
+			require.NoError(t, err)
+
+			req := &http.Request{
+				Body:          io.NopCloser(strings.NewReader(tt.body)),
+				Header:        make(http.Header),
+				ContentLength: int64(len(tt.body)),
+			}
+			if tt.unknownLen {
+				req.ContentLength = -1
+			}
+			if tt.contentType != "" {
+				req.Header.Set("Content-Type", tt.contentType)
+			}
+			if tt.encoding != "" {
+				req.Header.Set("Content-Encoding", tt.encoding)
+			}
+			profile := domain.NewRequestProfile("/v1/embeddings")
+
+			require.NoError(t, bi.Inspect(t.Context(), req, profile))
+
+			if tt.wantUntouch {
+				assert.Empty(t, profile.ModelName)
+				assert.Nil(t, profile.ModelCapabilities)
+			} else {
+				assert.Equal(t, tt.wantModel, profile.ModelName)
+				if !tt.skipCapCheck {
+					require.NotNil(t, profile.ModelCapabilities)
+					assert.Equal(t, tt.wantEmbed, profile.ModelCapabilities.Embeddings)
+				}
+			}
+
+			got, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.True(t, tt.body == string(got), "body must be restored byte-for-byte (len want %d got %d)", len(tt.body), len(got))
+		})
+	}
+}
+
+func TestBodyInspector_CloseReachesOriginalBody(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+	require.NoError(t, err)
+
+	for _, body := range []string{`{"model":"m"}`, "not json", ""} {
+		closer := &closeTracker{Reader: strings.NewReader(body)}
+		req := &http.Request{Body: closer, Header: make(http.Header), ContentLength: int64(len(body)) + 1}
+		require.NoError(t, bi.Inspect(t.Context(), req, domain.NewRequestProfile("/x")))
+		require.NoError(t, req.Body.Close())
+		assert.True(t, closer.closed, "Close must propagate for body %q", body)
+	}
+}
+
+type closeTracker struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTracker) Close() error { c.closed = true; return nil }
+
+func TestBodyInspector_PeekWindowBoundary(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+
+	for _, spaces := range []int{peekWindow - 1, peekWindow, peekWindow + 1, 4 * peekWindow} {
+		t.Run(fmt.Sprintf("%d leading spaces", spaces), func(t *testing.T) {
+			t.Parallel()
+			bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+			require.NoError(t, err)
+
+			body := strings.Repeat(" ", spaces) + `{"model":"x","input":"hi"}`
+			req := &http.Request{Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), ContentLength: int64(len(body))}
+			req.Header.Set("Content-Type", "application/json")
+			profile := domain.NewRequestProfile("/v1/embeddings")
+
+			require.NoError(t, bi.Inspect(t.Context(), req, profile))
+			assert.Equal(t, "x", profile.ModelName)
+			got, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.True(t, body == string(got), "body must be restored byte-for-byte")
+		})
+	}
+}
+
+// A chunked body of up to MaxBodySize is read whole and keeps full inspection (capabilities).
+// Beyond it the inspector behaves as it always has (it sees a truncated prefix), and the body
+// must still reach the backend intact.
+func TestBodyInspector_ChunkedLimitBoundary(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+
+	const prefix = `{"model":"x","input":"hi","pad":"`
+	const suffix = `"}`
+	build := func(total int) string {
+		return prefix + strings.Repeat("a", total-len(prefix)-len(suffix)) + suffix
+	}
+
+	tests := []struct {
+		name     string
+		size     int
+		wantFull bool
+	}{
+		{"limit-1", MaxBodySize - 1, true},
+		{"limit", MaxBodySize, true},
+		{"limit+1", MaxBodySize + 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+			require.NoError(t, err)
+
+			body := build(tt.size)
+			require.Len(t, body, tt.size)
+			req := &http.Request{Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), ContentLength: -1}
+			profile := domain.NewRequestProfile("/v1/embeddings")
+
+			require.NoError(t, bi.Inspect(t.Context(), req, profile))
+			if tt.wantFull {
+				assert.Equal(t, "x", profile.ModelName)
+				require.NotNil(t, profile.ModelCapabilities)
+				assert.True(t, profile.ModelCapabilities.Embeddings)
+			}
+			got, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.True(t, body == string(got), "body must be restored byte-for-byte")
+		})
+	}
+}
+
+// errAfterReader returns data, then err once and EOF after, mimicking a client that drops mid-body.
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (e *errAfterReader) Read(p []byte) (int, error) {
+	if len(e.data) == 0 {
+		// One-shot, like a real transport: the error is reported once, then the stream is at EOF.
+		err := e.err
+		e.err = io.EOF
+		return 0, err
+	}
+	n := copy(p, e.data)
+	e.data = e.data[n:]
+	return n, nil
+}
+
+func TestBodyInspector_PartialBodySurvivesReadError(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+	require.NoError(t, err)
+
+	for _, ct := range []string{"application/json", "text/plain", ""} {
+		prefix := `{"model":"x","input":"par`
+		closer := &closeTracker{Reader: &errAfterReader{data: []byte(prefix), err: io.ErrUnexpectedEOF}}
+		req := &http.Request{Body: closer, Header: make(http.Header), ContentLength: -1}
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		require.NoError(t, bi.Inspect(t.Context(), req, domain.NewRequestProfile("/x")))
+
+		got, rerr := io.ReadAll(req.Body)
+		assert.Equal(t, prefix, string(got), "consumed prefix must reach downstream (ct %q)", ct)
+		assert.ErrorIs(t, rerr, io.ErrUnexpectedEOF, "read error must propagate")
+		require.NoError(t, req.Body.Close())
+		assert.True(t, closer.closed)
+	}
+}
+
+// countingReader records how many bytes the inspector pulled from the client.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestBodyInspector_LeadingWhitespaceIsBounded(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+	require.NoError(t, err)
+
+	t.Run("blank 2MiB chunked body is skipped after the cap", func(t *testing.T) {
+		t.Parallel()
+		body := strings.Repeat(" ", 2*MaxBodySize) + `{"model":"x"}`
+		cr := &countingReader{r: iotest.OneByteReader(strings.NewReader(body))}
+		req := &http.Request{Body: io.NopCloser(cr), Header: make(http.Header), ContentLength: -1}
+		profile := domain.NewRequestProfile("/x")
+
+		require.NoError(t, bi.Inspect(t.Context(), req, profile))
+		assert.Empty(t, profile.ModelName)
+		// Work is bounded by the cap (plus one read-ahead window), not by body size.
+		assert.LessOrEqual(t, cr.n, maxLeadingWhitespace+2*peekWindow)
+
+		got, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		assert.True(t, body == string(got), "body must be restored byte-for-byte")
+	})
+
+	t.Run("padding under the cap is still inspected through short reads", func(t *testing.T) {
+		t.Parallel()
+		body := strings.Repeat(" \n", maxLeadingWhitespace/2-peekWindow) + `{"model":"x","input":"hi"}`
+		req := &http.Request{Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(body))), Header: make(http.Header), ContentLength: -1}
+		profile := domain.NewRequestProfile("/v1/embeddings")
+
+		require.NoError(t, bi.Inspect(t.Context(), req, profile))
+		assert.Equal(t, "x", profile.ModelName)
+		got, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		assert.True(t, body == string(got), "body must be restored byte-for-byte")
+	})
+}
+
+// A second Content-Encoding header line can carry a real coding even when the first says identity.
+func TestBodyInspector_RepeatedContentEncodingHeaders(t *testing.T) {
+	t.Parallel()
+	log, _, err := logger.New(&logger.Config{Level: "debug", PrettyLogs: false})
+	require.NoError(t, err)
+	bi, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+	require.NoError(t, err)
+
+	const body = `{"model":"nomic-embed-text"}`
+	for _, tt := range []struct {
+		name      string
+		values    []string
+		wantModel string
+	}{
+		{"identity then gzip", []string{"identity", "gzip"}, ""},
+		{"identity twice", []string{"identity", "identity"}, "nomic-embed-text"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := &http.Request{Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), ContentLength: int64(len(body))}
+			for _, v := range tt.values {
+				req.Header.Add("Content-Encoding", v)
+			}
+			profile := domain.NewRequestProfile("/v1/chat/completions")
+			require.NoError(t, bi.Inspect(t.Context(), req, profile))
+			assert.Equal(t, tt.wantModel, profile.ModelName)
+		})
+	}
+}
+
+func TestBodyInspector_PreserveAliasCase(t *testing.T) {
+	bi, err := NewBodyInspector(&mockStyledLogger{})
+	require.NoError(t, err)
+	bi.SetModelNameCasePreserver(func(name string) bool { return strings.EqualFold(name, "My-Alias") })
+	for _, size := range []int{32, MaxBodySize + 1000} {
+		for _, tc := range []struct{ name, want string }{
+			{"My-Alias", "My-Alias"},
+			{"MY-ALIAS", "MY-ALIAS"},
+			{" My-Alias ", "My-Alias"},
+			{"Native-Model:Latest", "native-model:latest"},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", size, tc.name), func(t *testing.T) {
+				body := fmt.Sprintf(`{"model":%q,"prompt":%q}`, tc.name, strings.Repeat("x", size))
+				for range 2 {
+					request, err := http.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(body))
+					require.NoError(t, err)
+					request.Header.Set("Content-Type", "application/json")
+					profile := domain.NewRequestProfile("/v1/completions")
+					require.NoError(t, bi.Inspect(t.Context(), request, profile))
+					assert.Equal(t, tc.want, profile.ModelName)
+					restored, err := io.ReadAll(request.Body)
+					require.NoError(t, err)
+					require.NoError(t, request.Body.Close())
+					assert.Equal(t, body, string(restored))
+				}
+			})
+		}
+	}
+}

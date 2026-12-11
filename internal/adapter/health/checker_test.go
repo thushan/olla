@@ -151,7 +151,7 @@ func TestHTTPHealthChecker_Check_Success(t *testing.T) {
 		CheckTimeout:   time.Second,
 	}
 
-	result, err := checker.Check(context.Background(), endpoint)
+	result, err := checker.Check(t.Context(), endpoint)
 
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
@@ -180,7 +180,7 @@ func TestHTTPHealthChecker_Check_NetworkError(t *testing.T) {
 		CheckTimeout:   time.Second,
 	}
 
-	result, err := checker.Check(context.Background(), endpoint)
+	result, err := checker.Check(t.Context(), endpoint)
 
 	if err == nil {
 		t.Fatal("Expected error but got none")
@@ -212,7 +212,7 @@ func TestHTTPHealthChecker_Check_SlowResponse(t *testing.T) {
 		CheckTimeout:   time.Minute,
 	}
 
-	result, err := checker.Check(context.Background(), endpoint)
+	result, err := checker.Check(t.Context(), endpoint)
 
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
@@ -231,22 +231,22 @@ func TestCircuitBreaker_BasicOperation(t *testing.T) {
 	cb := NewCircuitBreaker()
 	url := "http://localhost:11434"
 
-	if cb.IsOpen(url) {
+	if open, _ := cb.IsOpen(url, 0); open {
 		t.Error("Circuit breaker should be closed initially")
 	}
 
 	// Record failures until it opens
 	for range DefaultCircuitBreakerThreshold {
-		cb.RecordFailure(url)
+		cb.RecordFailure(url, 0)
 	}
 
-	if !cb.IsOpen(url) {
+	if open, _ := cb.IsOpen(url, 0); !open {
 		t.Error("Circuit breaker should be open after threshold failures")
 	}
 
 	// Record success should close it
-	cb.RecordSuccess(url)
-	if cb.IsOpen(url) {
+	cb.RecordSuccess(url, 0)
+	if open, _ := cb.IsOpen(url, 0); open {
 		t.Error("Circuit breaker should be closed after success")
 	}
 }
@@ -256,8 +256,8 @@ func TestCircuitBreaker_Cleanup(t *testing.T) {
 	url1 := "http://localhost:11434"
 	url2 := "http://localhost:11435"
 
-	cb.RecordFailure(url1)
-	cb.RecordFailure(url2)
+	cb.RecordFailure(url1, 0)
+	cb.RecordFailure(url2, 0)
 
 	active := cb.GetActiveEndpoints()
 	if len(active) != 2 {
@@ -280,7 +280,7 @@ func TestHealthChecker_StartStop(t *testing.T) {
 	styledLogger := logger.NewPlainStyledLogger(log)
 
 	checker := NewHTTPHealthChecker(mockRepo, styledLogger, &mockHTTPClient{statusCode: 200})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	err := checker.StartChecking(ctx)
 	if err != nil {
@@ -313,7 +313,7 @@ func TestHTTPHealthChecker_ForceHealthCheck(t *testing.T) {
 	styledLogger := logger.NewPlainStyledLogger(log) // Fix: add theme
 
 	checker := NewHTTPHealthChecker(mockRepo, styledLogger, mockClient)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Add some endpoints
 	configs := []config.EndpointConfig{
@@ -357,7 +357,7 @@ func TestHealthChecker_ConcurrentAccess(t *testing.T) {
 	styledLogger := logger.NewPlainStyledLogger(log)
 
 	checker := NewHTTPHealthChecker(mockRepo, styledLogger, mockClient)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	configs := make([]config.EndpointConfig, 5)
 	for i := range 5 {
@@ -380,14 +380,12 @@ func TestHealthChecker_ConcurrentAccess(t *testing.T) {
 	errors := make(chan error, 20)
 
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			err := checker.RunHealthCheck(ctx, false)
 			if err != nil {
 				errors <- err
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -417,9 +415,9 @@ func TestHTTPHealthChecker_PanicRecovery(t *testing.T) {
 			CheckTimeout:   time.Second,
 		},
 	}
-	mockRepo.LoadFromConfig(context.Background(), configs)
+	mockRepo.LoadFromConfig(t.Context(), configs)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	checker.StartChecking(ctx)
 	defer checker.StopChecking(ctx)
 
@@ -458,9 +456,9 @@ func TestHTTPHealthChecker_ConcurrentHealthChecks(t *testing.T) {
 			CheckTimeout:   time.Second,
 		}
 	}
-	mockRepo.LoadFromConfig(context.Background(), configs)
+	mockRepo.LoadFromConfig(t.Context(), configs)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	checker.StartChecking(ctx)
 	defer checker.StopChecking(ctx)
 
@@ -488,61 +486,6 @@ func TestHTTPHealthChecker_ConcurrentHealthChecks(t *testing.T) {
 	}
 }
 
-/*
-	func TestHTTPHealthChecker_StatusCodeLogging(t *testing.T) {
-		mockRepo := newMockRepository()
-
-		statusCodes := []int{200, 404, 500, 503}
-		mockClient := &statusCodeHTTPClient{
-			statusCodes: statusCodes,
-		}
-
-		loggerCfg := &logger.Config{Level: "debug", Theme: "default"} // Debug to capture all logs
-		log, cleanup, _ := logger.New(loggerCfg)
-		defer cleanup()
-		styledLogger := logger.NewPlainStyledLogger(log)
-
-		checker := NewHTTPHealthChecker(mockRepo, styledLogger, mockClient)
-
-		configs := make([]config.EndpointConfig, len(statusCodes))
-		for i := range statusCodes {
-			configs[i] = config.EndpointConfig{
-				Name:           fmt.Sprintf("endpoint-%d", i),
-				URL:            fmt.Sprintf("http://localhost:%d", 11434+i),
-				HealthCheckURL: "/health",
-				CheckTimeout:   time.Second,
-			}
-		}
-		mockRepo.LoadFromConfig(context.Background(), configs)
-
-		ctx := context.Background()
-		checker.StartChecking(ctx)
-		defer checker.StopChecking(ctx)
-
-		err := checker.RunHealthCheck(ctx, false)
-		if err != nil {
-			t.Fatalf("RunHealthCheck failed: %v", err)
-		}
-
-		// Verify endpoints have different statuses based on status codes
-		endpoints, _ := mockRepo.GetAll(ctx)
-
-		expectedStatuses := map[int]domain.EndpointStatus{
-			200: domain.StatusHealthy,
-			404: domain.StatusUnhealthy,
-			500: domain.StatusUnhealthy,
-			503: domain.StatusUnhealthy,
-		}
-
-		for i, endpoint := range endpoints {
-			expectedStatus := expectedStatuses[statusCodes[i]]
-			if endpoint.Status != expectedStatus {
-				t.Errorf("Endpoint %d: expected status %v for HTTP %d, got %v",
-					i, expectedStatus, statusCodes[i], endpoint.Status)
-			}
-		}
-	}
-*/
 func TestHTTPHealthChecker_ContextCancellation(t *testing.T) {
 	mockRepo := newMockRepository()
 
@@ -566,10 +509,10 @@ func TestHTTPHealthChecker_ContextCancellation(t *testing.T) {
 			CheckTimeout:   time.Second,
 		},
 	}
-	mockRepo.LoadFromConfig(context.Background(), configs)
+	mockRepo.LoadFromConfig(t.Context(), configs)
 
 	// Start checker
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	checker.StartChecking(ctx)
 	defer checker.StopChecking(ctx)
 
@@ -673,7 +616,7 @@ func TestUnhealthyCallbackPredicate(t *testing.T) {
 				}
 			}))
 
-			ctx := context.Background()
+			ctx := t.Context()
 			checker.checkEndpoint(ctx, ep)
 
 			// The callback dispatches asynchronously in a goroutine; give it a
@@ -701,20 +644,6 @@ func (p *panicHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	panic("simulated panic in health check")
 }
 
-type statusCodeHTTPClient struct {
-	statusCodes []int
-	callCount   int
-}
-
-func (s *statusCodeHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	statusCode := s.statusCodes[s.callCount%len(s.statusCodes)]
-	s.callCount++
-	return &http.Response{
-		StatusCode: statusCode,
-		Body:       http.NoBody,
-	}, nil
-}
-
 // TestStopChecking_DoubleInvoke verifies concurrent double-stops do not panic.
 // Previously, two callers that both passed the isRunning.Load() guard could
 // race to close(stopCh), causing a "close of closed channel" panic.
@@ -730,18 +659,194 @@ func TestStopChecking_DoubleInvoke(t *testing.T) {
 	checker := NewHTTPHealthChecker(mockRepo, styledLogger, &mockHTTPClient{statusCode: 200})
 
 	// Start the checker so isRunning == true.
-	if err := checker.StartChecking(context.Background()); err != nil {
+	if err := checker.StartChecking(t.Context()); err != nil {
 		t.Fatalf("StartChecking: %v", err)
 	}
 
-	// Two concurrent stops — neither should panic.
+	// Two concurrent stops - neither should panic.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	for range 2 {
 		go func() {
 			defer wg.Done()
-			_ = checker.StopChecking(context.Background())
+			_ = checker.StopChecking(t.Context())
 		}()
 	}
 	wg.Wait()
+}
+
+// panicRepository panics on GetAll after a configurable number of successful calls,
+// then returns normally - used to verify the healthCheckLoop survives a tick panic.
+type panicRepository struct {
+	*mockRepository
+	callsUntilPanic int
+	calls           int
+	mu              sync.Mutex
+}
+
+func (p *panicRepository) GetAll(ctx context.Context) ([]*domain.Endpoint, error) {
+	p.mu.Lock()
+	p.calls++
+	calls := p.calls
+	p.mu.Unlock()
+
+	if calls == p.callsUntilPanic {
+		panic("injected panic in GetAll")
+	}
+	return p.mockRepository.GetAll(ctx)
+}
+
+// TestHealthCheckLoop_SurvivesPanic verifies that a panic inside performHealthChecks
+// does not kill the healthCheckLoop goroutine. The loop must continue firing on
+// subsequent ticks and the isRunning flag must remain true after the panic.
+func TestHealthCheckLoop_SurvivesPanic(t *testing.T) {
+	t.Parallel()
+
+	loggerCfg := &logger.Config{Level: "error", Theme: "default"}
+	log, cleanup, _ := logger.New(loggerCfg)
+	defer cleanup()
+	styledLogger := logger.NewPlainStyledLogger(log)
+
+	panicRepo := &panicRepository{
+		mockRepository:  newMockRepository(),
+		callsUntilPanic: 1, // panic on the first tick
+	}
+
+	// Use a very short ticker interval so the test doesn't have to wait long.
+	checker := NewHTTPHealthChecker(panicRepo, styledLogger, &mockHTTPClient{statusCode: 200})
+
+	ctx := t.Context()
+
+	checker.isRunning.Store(true)
+	checker.ticker = time.NewTicker(20 * time.Millisecond)
+	go checker.healthCheckLoop(ctx)
+
+	// Wait long enough for two ticks (the first panics, the second must succeed).
+	time.Sleep(120 * time.Millisecond)
+
+	// isRunning must still be true - the loop survived the panic.
+	if !checker.isRunning.Load() {
+		t.Error("isRunning is false after tick panic; loop likely died")
+	}
+
+	// The second GetAll call (tick 2) must have happened, proving the loop continued.
+	panicRepo.mu.Lock()
+	calls := panicRepo.calls
+	panicRepo.mu.Unlock()
+
+	if calls < 2 {
+		t.Errorf("GetAll called %d times; expected >= 2 (loop must have continued past the panic)", calls)
+	}
+
+	_ = checker.StopChecking(ctx)
+}
+
+// blockingHTTPClient blocks in Do until the request context is cancelled, then
+// records that cancellation was observed. Used to verify that in-flight checks
+// are cancelled when the loop context is cancelled rather than running to their
+// full timeout.
+type blockingHTTPClient struct {
+	doEntered chan struct{} // closed the first time Do is entered, before it waits on ctx
+	cancelled chan struct{} // closed when a Do call observes ctx cancellation
+	doOnce    sync.Once
+}
+
+func (b *blockingHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	b.doOnce.Do(func() { close(b.doEntered) })
+	<-req.Context().Done()
+	select {
+	case <-b.cancelled:
+	default:
+		close(b.cancelled)
+	}
+	return nil, req.Context().Err()
+}
+
+// TestHealthCheckLoop_CancelledContextAbortsInFlightChecks verifies that when the
+// loop context is cancelled, any in-flight health check context is also cancelled
+// rather than running to its full per-tick timeout. Before the fix, checkCtx was
+// derived from context.Background() so cancelling the loop ctx had no effect on
+// the check in progress.
+func TestHealthCheckLoop_CancelledContextAbortsInFlightChecks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping shutdown-cancellation test in short mode")
+	}
+	t.Parallel()
+
+	loggerCfg := &logger.Config{Level: "error", Theme: "default"}
+	log, cleanup, _ := logger.New(loggerCfg)
+	defer cleanup()
+	styledLogger := logger.NewPlainStyledLogger(log)
+
+	repo := newMockRepository()
+
+	testURL, _ := url.Parse("http://localhost:19999")
+	healthURL, _ := url.Parse("http://localhost:19999/health")
+	ep := &domain.Endpoint{
+		Name:           "blocking-ep",
+		URL:            testURL,
+		HealthCheckURL: healthURL,
+		CheckTimeout:   5 * time.Second,
+		URLString:      testURL.String(),
+	}
+	repo.mu.Lock()
+	repo.endpoints[testURL.String()] = ep
+	repo.mu.Unlock()
+
+	blocking := &blockingHTTPClient{doEntered: make(chan struct{}), cancelled: make(chan struct{})}
+	checker := NewHTTPHealthChecker(repo, styledLogger, blocking)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	// Also release the context if an assertion below aborts the test early.
+	defer cancel()
+
+	// Drive a single performHealthChecks tick directly from a goroutine, then
+	// cancel the ctx once the check is genuinely in flight. We skip the ticker
+	// so the test is deterministic.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Per-tick timeout must also be short so cancellation is observable.
+		checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer checkCancel()
+		checker.performHealthChecks(checkCtx)
+	}()
+
+	// Wait until the check has actually reached the blocking Do() call before
+	// cancelling. performHealthChecks' per-endpoint goroutine races a
+	// buffered-semaphore send against ctx.Done() in a single select - cancelling
+	// too early means both branches can be simultaneously ready, and select
+	// picks between ready cases at random (documented Go behaviour, not a
+	// product bug: either branch is safe - skip the check on a cancelled
+	// context, or start it and let the downstream cancelled context fail it
+	// fast). That's what made this test flaky: on an unlucky draw the endpoint
+	// goroutine would return via the ctx.Done() branch without ever calling
+	// Do(), so blocking.cancelled would never close and the test would hang
+	// for the full timeout. Synchronising on doEntered removes the race by
+	// only cancelling once the check is genuinely blocked inside Do().
+	select {
+	case <-blocking.doEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("health check never reached the blocking Do() call")
+	}
+
+	cancel()
+
+	// The in-flight Do call should observe the cancellation promptly -
+	// cancellation propagates synchronously through the context tree once
+	// cancel() is called.
+	select {
+	case <-blocking.cancelled:
+		// pass - in-flight check was cancelled
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight health check was not cancelled within 2s after loop context was cancelled")
+	}
+
+	// Join the goroutine before returning so it can't linger past this test
+	// under go test -count N or alongside t.Parallel() siblings.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("performHealthChecks goroutine did not exit after cancellation")
+	}
 }

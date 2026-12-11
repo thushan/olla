@@ -8,6 +8,7 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - 'examples/**'
       - 'LICENSE'
       - '.gitignore'
       - '.dockerignore'
@@ -17,35 +18,42 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - 'examples/**'
       - 'LICENSE'
       - '.gitignore'
       - '.dockerignore'
       - '**/*.txt'
 
 env:
-  GO_VERSION: 1.24.x
-  GOLANGCILINT_VERSION: "2.11.4"
-  BETTERALIGN_VERSION: "0.8.2"
+  BUN_VERSION: "1.3.5"
+  # Keep in sync with GOLANGCI_LINT_VERSION in the makefile; betteralign is
+  # installed and pinned by the makefile itself (make align-check).
+  GOLANGCILINT_VERSION: "2.15.0"
 
 permissions:
   contents: read
   pull-requests: read
 
+# Deliberately NOT run here (user decision, not an oversight): the
+# claude-code-e2e / /olla-validate agent skills, test/scripts/* shell
+# scenarios, and `make test-stress`. These need real backends, take
+# multi-minute-to-multi-hour runs, or both - they're agent/human-gated
+# pre-release and post-major-change gates, not per-push/PR CI checks.
+# See docs/content/development/validation.md.
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go-version: ['1.24']
     steps:
-      - name: Configure Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: ${{ matrix.go-version }}
-          cache: true
-
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Verify dependencies
         run: go mod verify
@@ -53,17 +61,35 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
+      - name: Configure Bun
+        # make build now rebuilds the dashboard SPA, which needs Bun.
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
       - name: Run go vet
-        run: go vet ./...
+        run: make vet
 
       - name: Run go fmt check
         run: make fmt && git diff --exit-code
 
+      - name: Run frontend gates (vitest + svelte-check + font integrity)
+        run: make ci-web
+
       - name: Build
         run: make build
 
-      - name: Run tests
-        run: make test-race
+      - name: Run full test suite (incl. testing.Short()-gated tests)
+        # test-race-cover below runs with -short, which skips slower cases
+        # (stress tests, slow-shutdown scenarios) - this plain `test` pass is
+        # the only gate that actually executes them.
+        run: make test
+
+      - name: Run tests with race detection and coverage
+        # test-race-cover is test-race's exact selection (-race -short) plus a
+        # coverage profile - the Makefile is the single source of truth for
+        # what "the tests" means here.
+        run: make test-race-cover
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -76,30 +102,34 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - name: Configure Go
-        uses: actions/setup-go@v6
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          go-version: ${{ env.GO_VERSION }}
+          persist-credentials: false
+
+      - name: Configure Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
           cache: true
 
-      - name: Checkout
-        uses: actions/checkout@v6
-
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v7
+        # Kept on the dedicated action (not `make lint`) deliberately: the
+        # Makefile's lint target runs golangci-lint with --fix for local
+        # convenience, which would silently patch files in CI instead of
+        # failing the build. The action also gives caching and inline PR
+        # annotations `make lint` doesn't.
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v${{ env.GOLANGCILINT_VERSION }}
           args: --timeout=10m --max-same-issues=0 --max-issues-per-linter=0
+          # skip the online config-schema check against golangci-lint.run - it's
+          # network-dependent, redundant with `make ready` validating the config
+          # locally against the real linter, and was timing out CI runners
+          verify: false
 
       - name: betteralign checks
-        run: |
-          go install github.com/dkorunic/betteralign/cmd/betteralign@v${{ env.BETTERALIGN_VERSION }}
-          output=$(betteralign ./...)
-          if [ -n "$output" ]; then
-            echo "Struct alignment issues found:"
-            echo "$output"
-            exit 1
-          fi
+        run: make align-check
 
   cross-platform:
     name: Cross-Platform Build Validation
@@ -109,7 +139,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU for ARM64 emulation (Linux only)
         if: runner.os == 'Linux'
@@ -118,10 +150,16 @@ jobs:
           platforms: linux/arm64
 
       - name: Configure Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
+
+      - name: Configure Bun
+        # make build-release rebuilds the dashboard SPA, which needs Bun.
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Build and test native platform
         run: |

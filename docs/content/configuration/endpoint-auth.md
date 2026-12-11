@@ -9,6 +9,17 @@ keywords: olla auth, endpoint authentication, bearer token, api key, basic auth,
 Olla can attach outbound authentication headers to requests forwarded to a backend endpoint. This is
 for authenticating **Olla to the backend**. It has no bearing on how clients authenticate to Olla.
 
+!!! warning "Credentials in URLs are rejected at startup"
+    `url`, `health_check_url` and `model_url` must not contain an `@` (or its escaped form
+    `%40`), so `http://user:pass@host:8080` fails config load and `--validate-config`. Move
+    credentials into an `auth:` block (see below). Without this check the credentials would
+    reach the startup log and table; the status handlers only strip userinfo that parses as such.
+
+    The error names the endpoint and field but never echoes the configured value.
+
+    See [Release Notes: endpoint URLs are validated strictly](../about/release-notes.md#breaking-endpoint-urls-are-validated-strictly)
+    for the rules, and [the v0.0.29 entry](../about/release-notes.md#breaking-userinfo-urls-now-fail-startup) for the original rationale.
+
 ## When to Use It
 
 Most local inference servers (Ollama, llama.cpp without `--api-key`) run without authentication.
@@ -54,7 +65,9 @@ value is written to the header with no scheme prefix -- use `bearer` if the back
 
 ### `basic`
 
-Sends `Authorization: Basic <base64(user:pass)>`.
+Sends `Authorization: Basic <base64(user:pass)>`. This is the replacement for the
+`http://user:pass@host` userinfo form, which is rejected at startup (see the warning
+above).
 
 ```yaml
       - url: "http://internal-llm:8080"
@@ -64,6 +77,19 @@ Sends `Authorization: Basic <base64(user:pass)>`.
           type: basic
           username: "admin"
           password: "s3cr3t"
+```
+
+For secrets kept out of config, use the `username_file` / `password_file` variants (see
+[File-Based Secrets](#file-based-secrets-_file-suffix)):
+
+```yaml
+      - url: "http://internal-llm:8080"
+        name: "llamacpp-basic"
+        type: "llamacpp"
+        auth:
+          type: basic
+          username_file: "/run/secrets/llamacpp_user"
+          password_file: "/run/secrets/llamacpp_pass"
 ```
 
 ## Environment Variable Interpolation
@@ -222,6 +248,18 @@ The second rule guards against reflection. If you inject `X-Custom-Auth: <secret
 backend and that backend echoes the header back in its response, Olla removes it so the injected
 credential cannot leak back out. The strip is keyed on the header *name* you configured, not on
 anything the client sends, so custom client headers keep working as before.
+
+## Proxies and Redirects
+
+Credentials from `auth:` and `headers:` are sent on health checks, model discovery and
+proxied requests. For all three, Olla connects to the backend directly and ignores the
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables, so a proxy on the Olla host
+never sees your tokens. Make each backend reachable from the Olla host.
+
+Health checks and model discovery follow a redirect only when it stays on the same host and
+port (a same-host `http` to `https` upgrade is fine). A redirect to anywhere else is treated
+as a failed check or discovery, so the credential headers are never replayed at a host you
+did not configure.
 
 ## Fatal Startup Behaviour
 

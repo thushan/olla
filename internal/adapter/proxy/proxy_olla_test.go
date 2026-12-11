@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -36,17 +35,6 @@ func createTestOllaProxy(endpoints []*domain.Endpoint) (*olla.Service, *mockEndp
 	return proxy, selector, collector
 }
 
-func createTestOllaProxyWithConfig(endpoints []*domain.Endpoint, config *olla.Configuration) (*olla.Service, *mockEndpointSelector, ports.StatsCollector) {
-	collector := createTestStatsCollector()
-	discovery := &mockDiscoveryService{endpoints: endpoints}
-	selector := newMockEndpointSelector(collector)
-	proxy, err := olla.NewService(discovery, selector, config, collector, nil, createTestLogger())
-	if err != nil {
-		panic(fmt.Sprintf("failed to create Olla proxy: %v", err))
-	}
-	return proxy, selector, collector
-}
-
 // TestOllaProxyService_CircuitBreaker tests the circuit breaker functionality
 func TestOllaProxyService_CircuitBreaker(t *testing.T) {
 	config := &olla.Configuration{}
@@ -66,33 +54,33 @@ func TestOllaProxyService_CircuitBreaker(t *testing.T) {
 	cb := proxy.GetCircuitBreaker("test-endpoint")
 
 	// Initially closed (should allow requests)
-	if cb.IsOpen() {
+	if open, _ := cb.IsOpen(olla.HalfOpenStaleness); open {
 		t.Error("Circuit breaker should be closed initially")
 	}
 
 	// Record failures up to threshold
 	for i := range 4 { // threshold is 5
-		cb.RecordFailure()
-		if cb.IsOpen() {
+		cb.RecordFailure(0)
+		if open, _ := cb.IsOpen(olla.HalfOpenStaleness); open {
 			t.Errorf("Circuit breaker should remain closed after %d failures", i+1)
 		}
 	}
 
 	// One more failure should open the circuit
-	cb.RecordFailure()
-	if !cb.IsOpen() {
+	cb.RecordFailure(0)
+	if open, _ := cb.IsOpen(olla.HalfOpenStaleness); !open {
 		t.Error("Circuit breaker should be open after threshold failures")
 	}
 
 	// Should remain open for timeout period
 	time.Sleep(10 * time.Millisecond)
-	if !cb.IsOpen() {
+	if open, _ := cb.IsOpen(olla.HalfOpenStaleness); !open {
 		t.Error("Circuit breaker should remain open during timeout")
 	}
 
 	// Successful request should close it
-	cb.RecordSuccess()
-	if cb.IsOpen() {
+	cb.RecordSuccess(0)
+	if open, _ := cb.IsOpen(olla.HalfOpenStaleness); open {
 		t.Error("Circuit breaker should be closed after successful request")
 	}
 }
@@ -138,7 +126,7 @@ func TestOllaProxyService_CircuitBreaker_Integration(t *testing.T) {
 	// Check circuit breaker is open - note that HTTP 500s don't trigger circuit breaker
 	// Circuit breaker is for connection failures, not HTTP error status codes
 	cb := proxy.GetCircuitBreaker(endpoint.Name)
-	if cb.IsOpen() {
+	if open, _ := cb.IsOpen(olla.HalfOpenStaleness); open {
 		t.Log("Circuit breaker is open (this might be expected depending on implementation)")
 	} else {
 		t.Log("Circuit breaker remained closed - HTTP 500s don't trigger circuit breaker, only connection failures")
@@ -179,16 +167,14 @@ func TestOllaProxyService_ConnectionPools(t *testing.T) {
 	const numRequests = 10
 
 	for range numRequests {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			req, stats, rlog := createTestRequestWithStats("GET", "/api/test", "")
 			w := httptest.NewRecorder()
 			err := proxy2.ProxyRequestToEndpoints(req.Context(), w, req, []*domain.Endpoint{endpoint}, stats, rlog)
 			if err != nil {
 				t.Errorf("Request failed: %v", err)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -284,10 +270,10 @@ func TestOllaProxyService_AtomicStats(t *testing.T) {
 				if j%2 == 0 {
 					// Simulate success
 					latency := time.Duration((id*operationsPerGoroutine+j+1)*10) * time.Millisecond
-					proxy.RecordSuccess(nil, latency.Milliseconds(), 1000)
+					proxy.RecordSuccess(nil, "", latency.Milliseconds(), 1000)
 				} else {
 					// Simulate failure
-					proxy.RecordFailure(context.Background(), nil, time.Duration(10)*time.Millisecond, errors.New("test error"))
+					proxy.RecordFailure(t.Context(), nil, "", time.Duration(10)*time.Millisecond, errors.New("test error"))
 				}
 			}
 		}(i)
@@ -296,7 +282,7 @@ func TestOllaProxyService_AtomicStats(t *testing.T) {
 	wg.Wait()
 
 	// Test that GetStats() works - stats are now tracked via the base components
-	stats, err := proxy.GetStats(context.Background())
+	stats, err := proxy.GetStats(t.Context())
 	if err != nil {
 		t.Fatalf("GetStats failed: %v", err)
 	}

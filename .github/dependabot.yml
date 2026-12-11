@@ -8,6 +8,16 @@ updates:
     time: "02:00"
     timezone: Australia/Melbourne
   open-pull-requests-limit: 10
+  # Bundle routine minor/patch bumps into one PR so we review the week's Go
+  # dependency updates together instead of one PR per module. Majors still come
+  # through individually so a breaking change gets its own review.
+  groups:
+    go-modules:
+      patterns:
+      - "*"
+      update-types:
+      - minor
+      - patch
 - package-ecosystem: github-actions
   directory: "/"
   schedule:
@@ -16,3 +26,9 @@ updates:
     time: "22:00"
     timezone: Australia/Melbourne
   open-pull-requests-limit: 10
+  # One grouped PR for all workflow action bumps - they are low-risk and easier
+  # to review and merge together.
+  groups:
+    github-actions:
+      patterns:
+      - "*"

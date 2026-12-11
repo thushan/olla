@@ -6,6 +6,7 @@ const (
 	// Standard Content Types
 	ContentTypeJSON           = "application/json"
 	ContentTypeText           = "text/plain"
+	ContentTypePrometheus     = "text/plain; version=0.0.4; charset=utf-8"
 	ContentTypeHTML           = "text/html"
 	ContentTypeXML            = "application/xml"
 	ContentTypeJavaScript     = "application/javascript"
@@ -55,6 +56,7 @@ const (
 
 	// Standard HTTP Headers
 	HeaderContentType       = "Content-Type"
+	HeaderContentEncoding   = "Content-Encoding"
 	HeaderAccept            = "Accept"
 	HeaderAuthorization     = "Authorization"
 	HeaderUserAgent         = "User-Agent"
@@ -95,7 +97,7 @@ const (
 	HeaderCFConnectingIP = "CF-Connecting-IP"
 
 	// Profile Detection Headers
-	HeaderXProfileOllamaVersion = "X-ProfileOllama-Version"
+	HeaderXProfileOllamaVersion = "X-Ollama-Version"
 
 	// Olla-Specific Headers
 	HeaderXOllaRequestID       = "X-Olla-Request-ID"
@@ -107,6 +109,7 @@ const (
 	HeaderXOllaRoutingDecision = "X-Olla-Routing-Decision"
 	HeaderXOllaRoutingReason   = "X-Olla-Routing-Reason"
 	HeaderXOllaMode            = "X-Olla-Mode"
+	HeaderXOllaPartial         = "X-Olla-Partial" // merged /api/ps answer is missing endpoints
 
 	// Sticky session headers
 	HeaderXOllaSessionID       = "X-Olla-Session-ID"        // client-supplied or echoed session identifier

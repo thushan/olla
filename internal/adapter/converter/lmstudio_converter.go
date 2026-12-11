@@ -40,7 +40,7 @@ func (c *LMStudioConverter) GetFormatName() string {
 	return constants.ProviderPrefixLMStudio1
 }
 
-func (c *LMStudioConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (interface{}, error) {
+func (c *LMStudioConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (any, error) {
 	filtered := filterModels(models, filters)
 
 	data := make([]LMStudioModelData, 0, len(filtered))
@@ -52,7 +52,7 @@ func (c *LMStudioConverter) ConvertToFormat(models []*domain.UnifiedModel, filte
 	}
 
 	return LMStudioModelResponse{
-		Object: "list",
+		Object: objectList,
 		Data:   data,
 	}, nil
 }
@@ -75,7 +75,7 @@ func (c *LMStudioConverter) convertModel(model *domain.UnifiedModel) *LMStudioMo
 
 	return &LMStudioModelData{
 		ID:               helper.Alias,
-		Object:           "model",
+		Object:           objectModel,
 		Type:             modelType,
 		Publisher:        publisher,
 		Arch:             model.Family,

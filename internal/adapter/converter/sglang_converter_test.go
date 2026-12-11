@@ -137,7 +137,7 @@ func TestSGLangConverter_ConvertToFormat_ModelWithMetadata(t *testing.T) {
 
 	model := &domain.UnifiedModel{
 		ID: "test-model-with-metadata",
-		Metadata: map[string]interface{}{
+		Metadata: map[string]any{
 			"radix_cache_size":     int64(2097152),
 			"speculative_decoding": true,
 			"frontend_enabled":     true,
@@ -281,6 +281,10 @@ func TestSGLangConverter_DetermineOwner(t *testing.T) {
 		{"simple-model", constants.ProviderTypeSGLang},
 		{"", constants.ProviderTypeSGLang},
 		{"org/sub/model", "org"}, // Only first part counts
+		// hyphenated known-org fallback (now shared with the other converters
+		// via ExtractOwnerFromModelID)
+		{"mistralai-mistral-7b-instruct", "mistralai"},
+		{"meta-llama-3-8b", "meta"},
 	}
 
 	for _, tc := range testCases {

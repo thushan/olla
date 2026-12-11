@@ -2,7 +2,7 @@ package stats
 
 import (
 	"math/rand/v2"
-	"sort"
+	"slices"
 	"sync"
 )
 
@@ -18,11 +18,10 @@ type PercentileTracker interface {
 // It maintains a fixed-size sample of values, providing good statistical accuracy
 // with bounded memory usage (typically 100-200 samples vs 1000)
 type ReservoirSampler struct {
-	samples     []int64
-	sampleSize  int
-	count       int64
-	mu          sync.Mutex
-	initialized bool
+	samples    []int64
+	sampleSize int
+	count      int64
+	mu         sync.Mutex
 }
 
 // NewReservoirSampler creates a new reservoir sampler with the specified sample size
@@ -69,9 +68,7 @@ func (rs *ReservoirSampler) GetPercentiles() (p50, p95, p99 int64) {
 	// Create a copy to avoid modifying the original samples
 	sorted := make([]int64, len(rs.samples))
 	copy(sorted, rs.samples)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i] < sorted[j]
-	})
+	slices.Sort(sorted)
 
 	// Calculate percentile indices
 	p50Idx := len(sorted) * 50 / 100

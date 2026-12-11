@@ -39,7 +39,7 @@ Each backend type (Ollama, LM Studio, vLLM, OpenAI Compatibility) has a profile 
 - **Model Discovery** - How to find and parse available models
 - **Request Handling** - How to parse and route requests
 - **Native Intercepts** - Special handlers for platform-specific endpoints
-- **Resource Management** - Memory requirements and concurrency limits
+- **Resource Management** - Memory requirements and concurrency hints (metadata only: Olla does not currently enforce concurrency limits)
 - **Capability Detection** - Identifying model features (vision, embeddings, code)
 
 ## Profile Loading
@@ -53,7 +53,7 @@ Profiles are loaded during Olla startup in a specific order:
 !!! info "Profile Overrides"
     A custom profile with the same `name` as a built-in will completely replace the built-in profile.
 
-    For example, if you want to extend vLLM, creating a copy of `vllm.yaml` as `vllm-custom.yaml` will override the other profile.
+    Files load in lexical filename order and the last profile with a given `name` wins. A copy named `vllm-custom.yaml` sorts before `vllm.yaml` (`-` sorts before `.`), so the shipped file would win. Name the copy so it sorts after the original, for example `zz-vllm.yaml`, or edit the shipped file in place.
 
 ## Core Concepts
 
@@ -61,7 +61,7 @@ Profiles are loaded during Olla startup in a specific order:
 
 Basic meta data about an LLM Backend is provided in these fields.
 
-For example, the `vllm.yaml` file contains:
+For example, the `ollama.yaml` file contains:
 
 ```yaml
 name: ollama
@@ -153,6 +153,10 @@ api:
 - Paths are exact matches (no wildcards)
 - Order matters for `path_indices` references
 
+**Mixed fleets:**
+
+Declared paths also pick the candidate backends for a request. When any profile in the fleet declares the request path, only the profiles that declare it stay candidates. A backend that serves a path but does not declare it is therefore dropped from that path as soon as another backend declares it. The shipped profiles declare the standard `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens` and `/v1/rerank` paths for the backends that serve them, and a custom profile in `config/profiles/` that serves them needs the same entries.
+
 **Security benefit:**
 
 - Prevents access to administrative or dangerous endpoints
@@ -171,7 +175,10 @@ Some profiles have native handlers that intercept specific endpoints instead of 
 | ollama | `/api/tags` | Aggregates models across instances |
 | ollama | `/v1/models` | Converts to OpenAI format |
 | lmstudio | `/v1/models` | Handles LM Studio format |
+| text-embeddings-inference | `/v1/models` | Converts to OpenAI format |
 | all | `/api/pull` | Blocks model management |
+
+All other provider paths - including every TEI native endpoint such as `/embed`, `/rerank`, `/predict`, `/tokenize` and `/info` - are forwarded verbatim to a single backend with the `/olla/<prefix>` prefix stripped. No per-endpoint handlers exist for them.
 
 Generally, any time a backend returns models, Olla intercepts the call and returns a unified representation of all models in instances of the backend.
 
@@ -297,16 +304,22 @@ api:
 | `messages_path` | string | Yes | Backend path for the Anthropic Messages API (e.g., `/v1/messages`) |
 | `token_count` | boolean | No | Whether the backend supports the token counting endpoint |
 | `min_version` | string | No | Minimum backend version with Anthropic support |
-| `limitations` | list | No | Known limitations (e.g., `no_token_counting`, `token_counting_404`) |
+| `limitations` | list | No | Known limitations (e.g., `no_token_counting`, `token_counting_404`, `no_tool_use`) |
 
 **Backends with native Anthropic support**:
 
 | Backend | Min Version | Token Counting | Notes |
 |---------|-------------|----------------|-------|
 | vLLM | v0.11.1+ | No | High-performance inference |
-| llama.cpp | b4847+ | Yes | Only backend with full token counting |
+| vLLM-MLX | recent | Yes | Apple Silicon optimised |
+| llama.cpp | b4847+ | Yes | Wide format coverage |
 | LM Studio | v0.4.1+ | No | Desktop inference |
 | Ollama | v0.14.0+ | No | Popular local inference |
+| oMLX | v0.4.2+ | No | Apple Silicon (MLX) multi-model server; passthrough supported, token counting not yet forwarded |
+| Rapid-MLX | Not specified | No | Apple Silicon (MLX); native Anthropic Messages passthrough |
+| Docker Model Runner | recent | Yes | Containerised local inference |
+| SGLang | v0.5.9+ | Yes | On by default; older releases return 404 on `/v1/messages` |
+| LMDeploy | v0.13.0+ | Yes | On by default; declares `no_tool_use`, so tool requests are translated |
 
 When a client sends a request to `/olla/anthropic/v1/messages` and a backend has `anthropic_support.enabled: true`, Olla will bypass format translation and forward the request directly. This is referred to as **passthrough mode** and has near-zero overhead. See [API Translation](api-translation.md#passthrough-mode) for details.
 
@@ -350,7 +363,7 @@ api:
 # Platform characteristics
 characteristics:
   timeout: 5m                     # Request timeout
-  max_concurrent_requests: 10    # Concurrent request limit
+  max_concurrent_requests: 10  # Concurrent request limit - not enforced
   default_priority: 100           # Default endpoint priority
   streaming_support: true         # Supports streaming responses
 
@@ -412,7 +425,7 @@ resources:
     requires_gpu: false
     estimated_load_time_ms: 5000
   
-  concurrency_limits:             # Dynamic concurrency
+  concurrency_limits:  # metadata only, not enforced
     - min_memory_gb: 30
       max_concurrent: 1
     - min_memory_gb: 0
@@ -439,6 +452,9 @@ features:
       - /tokenize
       - /detokenize
 ```
+
+!!! note "Concurrency settings are not enforced"
+    Olla reads `characteristics.max_concurrent_requests` and `resources.concurrency_limits` as metadata only. It does not queue, reject or throttle requests against them, so the backend's own concurrency settings are what limit parallelism today.
 
 ## Creating Custom Profiles {#creating-custom-profiles}
 
@@ -467,7 +483,7 @@ api:
 
 characteristics:
   timeout: 2m
-  max_concurrent_requests: 5
+  max_concurrent_requests: 5  # not enforced
   streaming_support: true
 ```
 
@@ -633,9 +649,9 @@ Configure realistic resource requirements:
 
 ```yaml
 resources:
-  concurrency_limits:
+  concurrency_limits:  # metadata only, not enforced
     - min_memory_gb: 0
-      max_concurrent: 1  # LM Studio limitation
+      max_concurrent: 1  # LM Studio limitation (not enforced by Olla)
 ```
 
 ### 5. Version Your Profiles
@@ -662,10 +678,17 @@ Don't update versions in natively supported profiles however.
 | ollama | `ollama` | `ollama` | `/api/tags`, `/v1/models` |
 | lmstudio | `lm-studio` | `lmstudio`, `lm-studio`, `lm_studio` | `/v1/models` |
 | lemonade | `lemonade` | `lemonade` | `/v1/models` |
-| llamacpp | `llamacpp` | `llamacpp`, `llama-cpp`, `llama_cpp` | None |
+| llamacpp | `llamacpp` | `llamacpp` (aliases `llama-cpp`, `llama_cpp` available but commented out by default) | None |
 | vllm | `vllm` | `vllm` | None |
+| vllm-mlx | `vllm-mlx` | `vllm-mlx` | None |
 | sglang | `sglang` | `sglang` | None |
-| openai-compatible | `openai-compatible` (or `openai` — alias) | `openai`, `openai-compatible` | None |
+| omlx | `omlx` | `omlx` | None |
+| rapid-mlx | `rapid-mlx` | `rapid-mlx` | None |
+| litellm | `litellm` | `litellm` | None |
+| lmdeploy | `lmdeploy` | `lmdeploy` | None |
+| dmr | `docker-model-runner` | `dmr` | None |
+| text-embeddings-inference | `text-embeddings-inference` | `text-embeddings-inference`, `tei` | `/v1/models` |
+| openai-compatible | `openai-compatible` (or `openai`, alias) | `openai`, `openai-compatible` | None |
 
 ### Required Fields
 

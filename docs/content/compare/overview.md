@@ -27,7 +27,7 @@ Olla focuses on a specific problem: **making your existing LLM infrastructure re
 We don't try to:
 
 - Deploy models (that's GPUStack's job)
-- Translate APIs (that's LiteLLM's strength)  
+- Translate across 100+ cloud provider APIs (that's LiteLLM's strength -- Olla handles Anthropic<->OpenAI translation for local backends)
 - Serve models (that's Ollama/vLLM's purpose)
 
 Instead, we excel at:
@@ -49,7 +49,7 @@ Instead, we excel at:
 **Use [GPUStack](./gpustack.md) + Olla**: GPUStack orchestrates model deployment across GPUs, Olla provides the reliable routing layer on top.
 
 ### "I just want to run models locally"
-**Start with [Ollama](https://github.com/ollama/ollama)/[LocalAI](./localai.md)**: These are model servers. Add Olla when you need failover or have multiple instances.
+**Start with [Ollama](https://github.com/ollama/ollama)/[LocalAI](./localai.md)**: These are model servers. Add Olla when you need failover or have multiple instances. For a broader look at the options, see TensorFoundry's [LLM Inference Servers Compared](https://tensorfoundry.io/blog/llm-inference-servers-compared).
 
 ## Complementary Architectures
 
@@ -75,6 +75,8 @@ Applications
 └── LiteLLM → Cloud APIs (overflow)
 ```
 
+For enterprise-scale deployments spanning large GPU fleets, TensorFoundry's [FoundryOS](https://tensorfoundry.io/products/foundryos) provides a managed platform that builds on these same patterns.
+
 ### Hybrid Cloud Setup
 ```
 Applications
@@ -90,7 +92,7 @@ Applications
 Let's be honest about when Olla isn't the right choice:
 
 - **Single endpoint only**: If you'll only ever have one LLM endpoint, Olla adds unnecessary complexity
-- **Need API translation**: If your main need is converting between API formats, [LiteLLM](./litellm.md) is purpose-built for this
+- **Need broad API translation**: Olla translates between Anthropic Messages API and OpenAI format for local backends. If your main need is converting across 100+ cloud provider formats, [LiteLLM](./litellm.md) is purpose-built for that
 - **GPU orchestration**: If you need to deploy/manage models across GPUs, [GPUStack](./gpustack.md) or Kubernetes is what you want
 - **Serverless/Lambda**: Olla is designed for persistent infrastructure, not serverless
 
@@ -102,7 +104,7 @@ We built Olla to do one thing really well: make LLM infrastructure reliable. We'
 
 For in-depth comparisons with specific tools:
 
-- [Olla vs LiteLLM](./litellm.md) - API gateway vs infrastructure proxy
+- [Olla vs LiteLLM](./litellm.md) - API gateway vs infrastructure proxy (also see TensorFoundry's [Olla vs LiteLLM - Choosing an LLM Proxy](https://tensorfoundry.io/blog/olla-vs-litellm))
 - [Olla vs GPUStack](./gpustack.md) - Orchestration vs routing
 - [Olla vs LocalAI](./localai.md) - Model serving vs load balancing
 - [Integration Patterns](./integration-patterns.md) - Using tools together

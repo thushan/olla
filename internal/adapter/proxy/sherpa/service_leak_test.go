@@ -10,7 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/thushan/olla/internal/logger"
+)
+
+// pollCeiling and pollInterval bound the require.Eventually goroutine-count
+// polls in this file: generous enough to absorb scheduler jitter, tight
+// enough to keep the suite fast on the happy path.
+const (
+	pollCeiling  = 5 * time.Second
+	pollInterval = 10 * time.Millisecond
 )
 
 // TestCreateCombinedContext_NoGoroutineLeak verifies that the context merger doesn't leak goroutines
@@ -24,8 +33,8 @@ func TestCreateCombinedContext_NoGoroutineLeak(t *testing.T) {
 
 	// Create many contexts and ensure goroutines are cleaned up
 	for i := range 100 {
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		ctx2, cancel2 := context.WithCancel(context.Background())
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		ctx2, cancel2 := context.WithCancel(t.Context())
 
 		combinedCtx, combinedCancel := s.createCombinedContext(ctx1, ctx2)
 
@@ -45,19 +54,11 @@ func TestCreateCombinedContext_NoGoroutineLeak(t *testing.T) {
 		cancel2()
 	}
 
-	// Give goroutines time to exit
-	time.Sleep(100 * time.Millisecond)
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-
-	// Check goroutine count
-	finalGoroutines := runtime.NumGoroutine()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 { // Allow small variance for test framework
-		t.Errorf("Goroutine leak detected: initial=%d, final=%d, leaked=%d",
-			initialGoroutines, finalGoroutines, leaked)
-	}
+	// Wait for goroutines to exit
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine()-initialGoroutines <= 2 // allow small variance
+	}, pollCeiling, pollInterval, "goroutine leak detected")
 }
 
 // TestPerformTimedRead_NoGoroutineLeak verifies read operations don't leak goroutines
@@ -82,10 +83,8 @@ func TestPerformTimedRead_NoGoroutineLeak(t *testing.T) {
 	const numTimeoutTests = 20 // Reduced from 50
 
 	for range numTimeoutTests {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx := context.Background()
+		wg.Go(func() {
+			ctx := t.Context()
 
 			// Create a new state for each goroutine to avoid race conditions
 			localState := &streamState{}
@@ -101,16 +100,14 @@ func TestPerformTimedRead_NoGoroutineLeak(t *testing.T) {
 			if err == nil && result != nil {
 				t.Error("Expected timeout but got result")
 			}
-		}()
+		})
 	}
 
 	// Test context cancellation concurrently too
 	const numCancelTests = 20 // Reduced from 50
 	for range numCancelTests {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx, cancel := context.WithCancel(context.Background())
+		wg.Go(func() {
+			ctx, cancel := context.WithCancel(t.Context())
 
 			// Create a new state for each goroutine to avoid race conditions
 			localState := &streamState{}
@@ -126,7 +123,7 @@ func TestPerformTimedRead_NoGoroutineLeak(t *testing.T) {
 
 			// This should return nil due to context cancellation
 			s.performTimedRead(ctx, reader, localBuffer, 10*time.Millisecond, localState, logger)
-		}()
+		})
 	}
 
 	// Wait for all tests to complete
@@ -169,8 +166,8 @@ func TestStreamResponseWithTimeout_ClientDisconnect(t *testing.T) {
 
 	// Simulate multiple client disconnections
 	for range 20 {
-		clientCtx, clientCancel := context.WithCancel(context.Background())
-		upstreamCtx := context.Background()
+		clientCtx, clientCancel := context.WithCancel(t.Context())
+		upstreamCtx := t.Context()
 		writer := &mockWriter{}
 
 		// Start streaming in goroutine
@@ -204,19 +201,11 @@ func TestStreamResponseWithTimeout_ClientDisconnect(t *testing.T) {
 		reader.Seek(0, io.SeekStart)
 	}
 
-	// Give goroutines time to exit
-	time.Sleep(100 * time.Millisecond)
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-
-	// Check goroutine count
-	finalGoroutines := runtime.NumGoroutine()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 { // Allow small variance
-		t.Errorf("Goroutine leak detected: initial=%d, final=%d, leaked=%d",
-			initialGoroutines, finalGoroutines, leaked)
-	}
+	// Wait for goroutines to exit
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine()-initialGoroutines <= 2 // allow small variance
+	}, pollCeiling, pollInterval, "goroutine leak detected")
 }
 
 // Helper types for testing

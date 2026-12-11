@@ -2,7 +2,7 @@
 server:
   host: "localhost" # Use 0.0.0.0 to bind to all interfaces (so it's accessible externally)
   port: 40114 # default port for Olla - 4-OLLA
-  read_timeout: 20s
+  read_timeout: 30s
   read_header_timeout: 10s # max time to read request headers; guards against Slowloris, 10s suits any legitimate client
   write_timeout: 0s # for LLMs streaming, leave this as 0s
   shutdown_timeout: 10s # Graceful shutdown timeout, increase this for heavy sites that have long-running requests or lots of endpoints (30s is a good)
@@ -32,15 +32,13 @@ server:
     max_age: 300                     # preflight cache in seconds (5 minutes)
 
   request_limits:
-    max_body_size: 52428800  # 50MB
-    max_header_size: 524288  # 512KB
+    max_body_size: 104857600  # 100MB
+    max_header_size: 1048576  # 1MB
   rate_limits:
     global_requests_per_minute: 1000
     per_ip_requests_per_minute: 100
     health_requests_per_minute: 1000
     burst_size: 50
-    per_endpoint:
-      default_requests_per_minute: 200
     cleanup_interval: 5m
     trust_proxy_headers: false
     trusted_proxy_cidrs: [
@@ -51,9 +49,8 @@ server:
     ]
 
 proxy:
-  # NOTE: From v0.1.0+ we'll switch to Olla as the default proxy engine
-  #       Sherpa will continue to be maintained and supported for the
-  #       foreseeable future
+  # Olla is the default proxy engine. Sherpa remains maintained and supported
+  # for the foreseeable future, but new engine work lands in Olla.
   engine: "olla" # Available: sherpa, olla
   # Profile controls proxy engine (http) transport buffer behaviour
   # - "auto": Dynamically selects based on request size, type and other factors (default)
@@ -61,11 +58,11 @@ proxy:
   # - "standard": Normal HTTP delivery without forced flushing, suitable for REST APIs
   profile: "auto" # Available: auto, streaming, standard
   load_balancer: "least-connections" # Available: round-robin, least-connections, priority
-  stream_buffer_size: 8192 # Buffer size per request - larger = fewer syscalls, more memory
+  # stream_buffer_size: 8192 # Buffer size per request - larger = fewer syscalls, more memory. Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB).
   connection_timeout: 60s
   connection_keep_alive: 30s # TCP keep-alive interval for backend connections
-  response_timeout: 900s
-  read_timeout: 600s
+  response_timeout: 15m
+  read_timeout: 10m
   response_header_timeout: 30s # max wait for the backend's first response header; raise for backends that load models on demand (e.g. Lemonade)
   tls_handshake_timeout: 10s # max time allowed for a TLS handshake with a backend
 
@@ -78,45 +75,33 @@ proxy:
     max_sessions: 10000         # LRU evicts oldest sessions when full
     key_sources:                # tried in order; first match wins
       - "session_header"        # X-Olla-Session-ID header (explicit client opt-in)
-      - "prefix_hash"           # FNV-1a hash of first N bytes of messages JSON (best cache locality)
+      - "prefix_hash"           # 64-bit FNV-1a hash of first N bytes of messages JSON (best cache locality)
       - "auth_header"           # Authorization header hash (per-user affinity)
       # - "ip"                  # client IP (opt-in; unreliable behind NAT/Docker)
     prefix_hash_bytes: 512      # how many leading bytes of the messages field to hash
 
-  # DEPRECATED as of v0.0.16 - These fields are no longer used
-  # max_retries: 3        # Replaced by retry.max_attempts
-  # retry_backoff: 500ms  # Now uses intelligent exponential backoff
-  
-  # Connection failure retry settings (applies to both Sherpa and Olla engines)
-  # When enabled, the proxy will automatically retry failed requests on other healthy endpoints
-  retry:
-    enabled: true # Enable automatic retry on connection failures
-    on_connection_failure: true # Retry when connection to backend fails (connection refused, reset, timeout)
-    max_attempts: 0 # Maximum retry attempts (0 = try all available endpoints once)
-    # Connection errors that trigger retry:
-    # - Connection refused (backend is down)
-    # - Connection reset (backend crashed)
-    # - Connection timeout (backend is overloaded)
-    # - Network unreachable (network issues)
-    # Failed endpoints are immediately marked as unhealthy and removed from the retry pool
+  # Failover: when a connection to a backend fails (refused, reset, network
+  # unreachable), Olla marks that endpoint unhealthy and retries the request on
+  # the other healthy endpoints. Timeouts and HTTP error statuses (5xx, 429) do
+  # not fail over. Once any part of the response has reached the client the
+  # request is never retried. The defaults below are the behaviour with no block.
+  # retry:
+  #   enabled: true           # false = one attempt, no failover
+  #   max_attempts: 0         # 0 = every eligible endpoint once; N caps attempts
+  #   non_idempotent: true    # false = POST/PATCH/DELETE are not replayed after a connection failure
+
+  # DEPRECATED as of v0.0.16 - these do nothing; set proxy.retry above instead.
+  # max_retries: 3
+  # retry_backoff: 500ms
 
 discovery:
   type: "static"
   refresh_interval: 30s
-  
-  # Health check and recovery settings
-  health_check:
-    initial_delay: 1s # Delay before first health check
-    # When an endpoint fails during request processing:
-    # - It's immediately marked as unhealthy
-    # - Consecutive failures increment, causing exponential backoff
-    # - Next check time = now + (consecutive_failures * 2) seconds (max 60s)
-    # - Health checker will automatically recover endpoints when they're back online
-  
+
   static:
     endpoints:
       # See docs for details on configuring endpoints:
-      # http://127.0.0.1:8000/olla/configuration/overview/#endpoint-configuration
+      # https://thushan.github.io/olla/configuration/overview/#endpoint-configuration
       - url: "http://localhost:11434"
         name: "local-ollama"
         type: "ollama"
@@ -141,6 +126,20 @@ discovery:
         health_check_url: "/health"
         check_interval: 5s
         check_timeout: 2s
+      # Backends behind credentials use an auth: block, not userinfo in the URL.
+      # An embedded user:pass@host form is rejected at startup to keep secrets
+      # out of status/dashboard JSON. Inline values support ${VAR}; use
+      # username_file / password_file (or token_file / key_file for the other
+      # types) to read from a file. See:
+      # https://thushan.github.io/olla/configuration/endpoint-auth/
+      #
+      # - url: "http://protected-llm:8080"
+      #   name: "protected-llm"
+      #   type: "openai-compatible"
+      #   auth:
+      #     type: basic           # bearer / api_key also supported
+      #     username: "user"
+      #     password: "pass"
   model_discovery:
     enabled: true
     interval: 5m
@@ -154,7 +153,6 @@ model_registry:
   enable_unifier: true
 
   unification:
-    enabled: true
     stale_threshold: 24h  # How long to keep models in memory after last seen
     cleanup_interval: 10m  # How often to check for stale models
   
@@ -196,6 +194,28 @@ logging:
 
 engineering:
   show_nerdstats: false
+
+# Admin dashboard (read-only, no auth). Gated by network-layer allowlists: a
+# request must come from an allowed CIDR AND present an allowed Host header.
+# Proxy headers (X-Forwarded-For, X-Real-IP) are never consulted for this
+# decision, so a reverse proxy on the same host defeats the loopback check.
+# Loopback-only default matches the bare-metal first-run; Docker operators
+# typically need to widen access_policy.allowed_cidrs to the bridge gateway's
+# subnet. IP-literal Hosts (127.0.0.1, [::1]) are auto-accepted, so only the
+# non-IP "localhost" needs to appear in allowed_hosts.
+dashboard:
+  enabled: true
+  access_policy:
+    allowed_cidrs:
+      - "127.0.0.0/8"
+      - "::1/128"
+    allowed_hosts:
+      - "localhost"
+  # gate_internal_api is reserved for a future release and is inert today:
+  # setting it true has no effect (Olla logs a warning at startup if set).
+  # Once wired, it will extend the same access_policy to the rest of
+  # /internal/* and /version.
+  gate_internal_api: false
 
 # Model aliases allow mapping a single virtual model name to multiple actual model names
 # across different backends. When a request arrives with an alias, olla finds endpoints

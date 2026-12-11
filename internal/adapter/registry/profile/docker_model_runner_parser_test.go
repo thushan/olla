@@ -34,7 +34,7 @@ func TestDockerModelRunnerParser_Parse(t *testing.T) {
 
 		model := models[0]
 		assert.Equal(t, "ai/smollm2", model.Name)
-		assert.Equal(t, constants.ProviderTypeDockerMR, model.Type)
+		assert.Empty(t, model.Type, "provider names are not model kinds")
 		require.NotNil(t, model.Details)
 		require.NotNil(t, model.Details.ModifiedAt)
 		assert.Equal(t, int64(1734000000), model.Details.ModifiedAt.Unix())
@@ -209,7 +209,6 @@ func TestDockerModelRunnerParser_NamespaceFormats(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.modelID, func(t *testing.T) {
 			t.Parallel()
 			response := `{"object":"list","data":[{"id":"` + tc.modelID + `","object":"model","created":1734000007,"owned_by":"docker"}]}`

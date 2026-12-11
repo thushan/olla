@@ -29,7 +29,7 @@ func (c *LlamaCppConverter) GetFormatName() string {
 	return constants.ProviderTypeLlamaCpp
 }
 
-func (c *LlamaCppConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (interface{}, error) {
+func (c *LlamaCppConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (any, error) {
 	filtered := filterModels(models, filters)
 
 	data := make([]profile.LlamaCppModel, 0, len(filtered))
@@ -41,7 +41,7 @@ func (c *LlamaCppConverter) ConvertToFormat(models []*domain.UnifiedModel, filte
 	}
 
 	return profile.LlamaCppResponse{
-		Object: "list",
+		Object: objectList,
 		Data:   data,
 	}, nil
 }
@@ -49,7 +49,7 @@ func (c *LlamaCppConverter) ConvertToFormat(models []*domain.UnifiedModel, filte
 func (c *LlamaCppConverter) convertModel(model *domain.UnifiedModel) *profile.LlamaCppModel {
 	// llama.cpp uses simple OpenAI-compatible format with minimal fields
 	now := time.Now().Unix()
-	modelID := c.findLlamaCppNativeName(model)
+	modelID := c.FindNativeName(model)
 	if modelID == "" {
 		// Fallback to first alias or unified ID
 		if len(model.Aliases) > 0 {
@@ -61,22 +61,12 @@ func (c *LlamaCppConverter) convertModel(model *domain.UnifiedModel) *profile.Ll
 
 	llamaModel := &profile.LlamaCppModel{
 		ID:      modelID,
-		Object:  "model",
+		Object:  objectModel,
 		Created: now,
 		OwnedBy: c.determineOwner(modelID),
 	}
 
 	return llamaModel
-}
-
-// findLlamaCppNativeName looks for the native llama.cpp name from aliases
-func (c *LlamaCppConverter) findLlamaCppNativeName(model *domain.UnifiedModel) string {
-	// Use base converter to find llamacpp-specific alias
-	alias, found := c.BaseConverter.FindProviderAlias(model)
-	if found {
-		return alias
-	}
-	return ""
 }
 
 // determineOwner extracts the organisation from the model ID or defaults to "llamacpp"

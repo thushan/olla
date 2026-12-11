@@ -138,6 +138,44 @@ func TestProviderCompatibility(t *testing.T) {
 			providerType: "lemonade",
 			compatible:   false,
 		},
+		// oMLX provider should only accept omlx endpoints
+		{
+			name:         "omlx provider accepts omlx",
+			endpointType: "omlx",
+			providerType: "omlx",
+			compatible:   true,
+		},
+		{
+			name:         "omlx provider rejects ollama",
+			endpointType: "ollama",
+			providerType: "omlx",
+			compatible:   false,
+		},
+		{
+			name:         "omlx provider rejects vllm",
+			endpointType: "vllm",
+			providerType: "omlx",
+			compatible:   false,
+		},
+		// Rapid-MLX provider should only accept rapid-mlx endpoints
+		{
+			name:         "rapid-mlx provider accepts rapid-mlx",
+			endpointType: "rapid-mlx",
+			providerType: "rapid-mlx",
+			compatible:   true,
+		},
+		{
+			name:         "rapid-mlx provider rejects ollama",
+			endpointType: "ollama",
+			providerType: "rapid-mlx",
+			compatible:   false,
+		},
+		{
+			name:         "rapid-mlx provider rejects vllm",
+			endpointType: "vllm",
+			providerType: "rapid-mlx",
+			compatible:   false,
+		},
 		// Unknown provider should reject everything
 		{
 			name:         "unknown provider rejects ollama",
@@ -216,11 +254,71 @@ func TestProviderCompatibility_RealFactory(t *testing.T) {
 			endpointType: "openai",
 			wantCompat:   true,
 		},
+		// oMLX is OpenAI-compatible — openai provider must include it
+		{
+			name:         "openai provider accepts omlx-typed endpoint",
+			providerType: "openai",
+			endpointType: "omlx",
+			wantCompat:   true,
+		},
+		// oMLX provider stays scoped to its own endpoints
+		{
+			name:         "omlx provider accepts omlx-typed endpoint",
+			providerType: "omlx",
+			endpointType: "omlx",
+			wantCompat:   true,
+		},
+		{
+			name:         "omlx provider rejects ollama-typed endpoint",
+			providerType: "omlx",
+			endpointType: "ollama",
+			wantCompat:   false,
+		},
+		// Rapid-MLX is OpenAI-compatible, so openai provider must include it
+		{
+			name:         "openai provider accepts rapid-mlx-typed endpoint",
+			providerType: "openai",
+			endpointType: "rapid-mlx",
+			wantCompat:   true,
+		},
+		// Rapid-MLX provider stays scoped to its own endpoints
+		{
+			name:         "rapid-mlx provider accepts rapid-mlx-typed endpoint",
+			providerType: "rapid-mlx",
+			endpointType: "rapid-mlx",
+			wantCompat:   true,
+		},
+		{
+			name:         "rapid-mlx provider rejects ollama-typed endpoint",
+			providerType: "rapid-mlx",
+			endpointType: "ollama",
+			wantCompat:   false,
+		},
 		// Provider-specific routes must stay scoped.
 		{
 			name:         "ollama provider rejects openai-typed endpoint",
 			providerType: "ollama",
 			endpointType: "openai",
+			wantCompat:   false,
+		},
+		// TEI provider stays scoped to its own endpoints; the short "tei" URL
+		// alias must resolve to the same profile as the canonical name.
+		{
+			name:         "text-embeddings-inference provider accepts text-embeddings-inference-typed endpoint",
+			providerType: "text-embeddings-inference",
+			endpointType: "text-embeddings-inference",
+			wantCompat:   true,
+		},
+		{
+			name:         "tei alias resolves to the same profile as the canonical name",
+			providerType: "tei",
+			endpointType: "text-embeddings-inference",
+			wantCompat:   true,
+		},
+		{
+			name:         "text-embeddings-inference provider rejects ollama-typed endpoint",
+			providerType: "text-embeddings-inference",
+			endpointType: "ollama",
 			wantCompat:   false,
 		},
 	}

@@ -118,9 +118,12 @@ go test -bench=BenchmarkProxyComparison -benchmem \
 ### Load Balancer Performance
 
 ```bash
-# Test balancer strategies
-go test -bench=BenchmarkBalancer -benchmem \
-    ./internal/adapter/balancer/
+# Test all balancer strategies (or use make bench-balancer)
+go test -bench="BenchmarkFactory|BenchmarkPriority|BenchmarkRoundRobin|BenchmarkLeastConnections" \
+    -benchmem ./internal/adapter/balancer/
+
+# Via make
+make bench-balancer
 ```
 
 ### Concurrent Performance
@@ -164,7 +167,7 @@ go build -gcflags="-m -m" ./...
 
 # Example output:
 # ./internal/adapter/stats/collector.go:42: moved to heap: data
-# ./internal/adapter/stats/collector.go:43: inlining call to atomic.AddInt64
+# ./internal/adapter/stats/collector.go:43: inlining call to atomic.(*Int64).Add
 ```
 
 ## CPU Profiling
@@ -212,7 +215,7 @@ func processRequest() []byte {
 
 // Good - uses pool
 var bufferPool = sync.Pool{
-    New: func() interface{} {
+    New: func() any {
         buf := make([]byte, 1024)
         return &buf
     },
@@ -229,7 +232,7 @@ func processRequest() []byte {
 
 ```go
 // Bad - interface conversion overhead
-func process(v interface{}) {
+func process(v any) {
     str := v.(string)
     // use str
 }
@@ -271,13 +274,13 @@ func (c *Counter) Inc() {
     c.mu.Unlock()
 }
 
-// Good - atomic operation
+// Good - typed atomic (what the stats collectors use)
 type Counter struct {
-    value int64
+    value atomic.Int64
 }
 
 func (c *Counter) Inc() {
-    atomic.AddInt64(&c.value, 1)
+    c.value.Add(1)
 }
 ```
 
@@ -321,7 +324,7 @@ jobs:
       
       - uses: actions/setup-go@v4
         with:
-          go-version: '1.24'
+          go-version: '1.27'
       
       - name: Run benchmarks
         run: |
@@ -508,3 +511,8 @@ func BenchmarkGood(b *testing.B) {
 - See [Technical Patterns](patterns.md) for optimisation techniques
 - Check current benchmarks in `internal/adapter/proxy/`
 - Run `make bench` to establish baseline
+
+## Further Reading
+
+- TensorFoundry's [What we found when we benchmarked Olla](https://tensorfoundry.io/blog/olla-performance-benchmarks) - TensorFoundry's own benchmark of proxy overhead, memory and failover (Olla is a TensorFoundry project, so treat this as first-party, not third-party, measurement)
+- [Olla benchmarks](https://tensorfoundry.io/products/olla/benchmarks) on TensorFoundry

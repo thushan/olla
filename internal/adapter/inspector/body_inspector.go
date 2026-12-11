@@ -1,12 +1,14 @@
 package inspector
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/thushan/olla/internal/core/constants"
@@ -27,8 +29,15 @@ const (
 	// when "model" appears after large fields (e.g. a multi-megabyte "messages" array);
 	// 8 MB accommodates typical vision payloads while staying well within practical limits.
 	// Requests where "model" is absent or appears beyond this ceiling will not be routed by
-	// model name — capability-based or default routing applies instead.
+	// model name - capability-based or default routing applies instead.
 	modelScanSize = 8 * 1024 * 1024
+
+	// peekWindow is the span of leading whitespace examined per step when deciding whether a body is
+	// a JSON object; it is also the bufio size, so it is the only per-request allocation added.
+	peekWindow = 256
+
+	// maxLeadingWhitespace caps how much leading whitespace we look past before giving up.
+	maxLeadingWhitespace = 4096
 )
 
 type modelRequest struct {
@@ -37,9 +46,10 @@ type modelRequest struct {
 
 // BodyInspector extracts model names from request bodies
 type BodyInspector struct {
-	logger      logger.StyledLogger
-	bufferPool  *pool.Pool[*bytes.Buffer]
-	maxBodySize int64
+	logger                logger.StyledLogger
+	preserveModelNameCase func(string) bool
+	bufferPool            *pool.Pool[*bytes.Buffer]
+	maxBodySize           int64
 }
 
 func NewBodyInspector(logger logger.StyledLogger) (*BodyInspector, error) {
@@ -57,6 +67,12 @@ func NewBodyInspector(logger logger.StyledLogger) (*BodyInspector, error) {
 	}, nil
 }
 
+// SetModelNameCasePreserver configures names whose case must reach routing unchanged.
+// Call only during construction, before the inspector handles requests.
+func (bi *BodyInspector) SetModelNameCasePreserver(preserve func(string) bool) {
+	bi.preserveModelNameCase = preserve
+}
+
 func (bi *BodyInspector) Name() string {
 	return BodyInspectorName
 }
@@ -66,49 +82,30 @@ func (bi *BodyInspector) Inspect(ctx context.Context, r *http.Request, profile *
 		return nil
 	}
 
-	contentType := r.Header.Get(constants.HeaderContentType)
-	if !strings.Contains(strings.ToLower(contentType), constants.ContentTypeJSON) {
-		bi.logger.Debug("Skipping body inspection for non-JSON content", "content_type", contentType)
+	// The body decides, not the header: curl -d sends form-urlencoded, fetch() with a string
+	// body sends text/plain and plenty of scripts send nothing, yet all carry JSON. Skipping on
+	// Content-Type left those requests model-less, so they were routed to any compatible host.
+	// Multipart and encoded bodies are opaque to us (we never decompress), and anything that
+	// does not open with '{' cannot hold a top-level model field.
+	if bi.opaqueBody(r) {
+		return nil
+	}
+	if !bi.looksLikeJSONObject(r) {
 		return nil
 	}
 
-	// For large requests (e.g. vision with base64 images) we still need the model name for
-	// routing, but buffering the full body just to parse JSON is wasteful and would OOM for
-	// multi-megabyte payloads. Instead, stream-scan up to modelScanSize bytes using a
-	// TeeReader so all bytes read are captured for body restoration, and locate the top-level
-	// "model" key using token-level iteration that skips large nested values without buffering
-	// them. This handles the case where "messages" (with large base64 images) precedes "model".
+	// Large requests (e.g. vision with base64 images) still need the model name for routing,
+	// but buffering the full body just to parse JSON is wasteful and would OOM for
+	// multi-megabyte payloads. Instead stream-scan up to modelScanSize bytes (see inspectLarge).
 	if r.ContentLength > bi.maxBodySize {
-		// captured is a locally-allocated bytes.Buffer (not from a sync.Pool), so
-		// captured.Bytes() is safe to use directly without an extra copy — unlike the
-		// small-body path below which must copy buffer.Bytes() to avoid pool aliasing
-		// once the deferred Reset()/Put() runs.
-		captured := &bytes.Buffer{}
-		origBody := r.Body
-		tee := io.TeeReader(io.LimitReader(origBody, modelScanSize), captured)
-
-		modelName := extractTopLevelModelFieldFromReader(tee)
-
-		// Restore body: bytes the decoder read (captured via TeeReader) + remaining original body.
-		// The decoder may have stopped before the limit, so origBody still holds the unconsumed tail.
-		// readCloser ensures Close() propagates to origBody to drain the connection and avoid leaks.
-		r.Body = readCloser{
-			Reader: io.MultiReader(bytes.NewReader(captured.Bytes()), origBody),
-			Closer: origBody,
-		}
-
-		if modelName != "" {
-			profile.ModelName = bi.normalizeModelName(modelName)
-			bi.logger.Debug("Extracted model name from large request body scan",
-				"model", profile.ModelName, "content_length", r.ContentLength)
-		} else {
-			bi.logger.Debug("Could not extract model name from large request body",
-				"content_length", r.ContentLength)
-		}
+		bi.inspectLarge(r, profile)
 		return nil
 	}
 
-	buffer := bi.bufferPool.Get()
+	buffer, err := bi.bufferPool.Get()
+	if err != nil {
+		return fmt.Errorf("body inspector: buffer pool exhausted: %w", err)
+	}
 	defer func() {
 		buffer.Reset()
 		bi.bufferPool.Put(buffer)
@@ -118,6 +115,13 @@ func (bi *BodyInspector) Inspect(ctx context.Context, r *http.Request, profile *
 
 	if _, err := io.Copy(buffer, limitedReader); err != nil {
 		bi.logger.Debug("Failed to read request body", "error", err)
+		// Hand back what we consumed, then the same error: io.Copy has already taken it from
+		// the original body, which may well return a clean EOF next. Dropping the prefix would
+		// turn a partial body into an empty one; dropping the error would hide the truncation.
+		r.Body = readCloser{
+			Reader: io.MultiReader(bytes.NewReader(append([]byte(nil), buffer.Bytes()...)), errReader{err: err}),
+			Closer: r.Body,
+		}
 		return nil
 	}
 
@@ -146,6 +150,21 @@ func (bi *BodyInspector) Inspect(ctx context.Context, r *http.Request, profile *
 		// Only set capabilities if they require special features beyond basic chat
 		if capabilities.VisionUnderstanding || capabilities.FunctionCalling ||
 			capabilities.Embeddings || capabilities.CodeGeneration {
+			// the path inspector may already have set what the path implies
+			// (rerank, classification, native embed); keep it beside the body's
+			if prior := profile.ModelCapabilities; prior != nil {
+				capabilities.Rerank = prior.Rerank
+				capabilities.Classification = prior.Classification
+				// a rerank or classification path outranks the body's embeddings
+				// guess: rerank bodies carry `input`/`texts`, and no model is
+				// both an embedder and a reranker, so keeping both would
+				// match nothing
+				if prior.Rerank || prior.Classification {
+					capabilities.Embeddings = prior.Embeddings
+				} else {
+					capabilities.Embeddings = capabilities.Embeddings || prior.Embeddings
+				}
+			}
 			profile.ModelCapabilities = capabilities
 			bi.logger.Debug("Detected required capabilities from request",
 				"vision", capabilities.VisionUnderstanding,
@@ -159,12 +178,124 @@ func (bi *BodyInspector) Inspect(ctx context.Context, r *http.Request, profile *
 	return nil
 }
 
+// opaqueBody reports bodies we must not look inside: multipart (the model, if any, is a form
+// part) and anything with a Content-Encoding, which we deliberately never decompress.
+func (bi *BodyInspector) opaqueBody(r *http.Request) bool {
+	ct := strings.ToLower(r.Header.Get(constants.HeaderContentType))
+	if strings.HasPrefix(strings.TrimSpace(ct), "multipart/") {
+		bi.logger.Debug("Skipping body inspection for multipart content", "content_type", ct)
+		return true
+	}
+	for _, enc := range r.Header.Values(constants.HeaderContentEncoding) {
+		if !isIdentityEncoding(enc) {
+			bi.logger.Debug("Skipping body inspection for encoded content", "content_encoding", enc)
+			return true
+		}
+	}
+	return false
+}
+
+// isIdentityEncoding reports whether a Content-Encoding value means no encoding. "identity" is
+// the registered name for that, and some clients send it explicitly. An empty value is treated
+// the same way. A list such as "gzip, identity" is not identity: it still carries a real coding.
+func isIdentityEncoding(enc string) bool {
+	enc = strings.TrimSpace(enc)
+	return enc == "" || strings.EqualFold(enc, "identity")
+}
+
+// looksLikeJSONObject peeks at the first non-whitespace byte without consuming it. It asks for
+// one more byte at a time so it never waits for data beyond what the decision needs. The body
+// is always left readable from its first byte.
+func (bi *BodyInspector) looksLikeJSONObject(r *http.Request) bool {
+	origBody := r.Body
+	br := bufio.NewReaderSize(origBody, peekWindow)
+
+	// skipped holds whitespace consumed to look further ahead; it is replayed ahead of br so
+	// the body is always left readable from its first byte. Only a padded body allocates it.
+	var skipped []byte
+	defer func() {
+		var rd io.Reader = br
+		if len(skipped) > 0 {
+			rd = io.MultiReader(bytes.NewReader(skipped), br)
+		}
+		r.Body = readCloser{Reader: rd, Closer: origBody}
+	}()
+
+	for {
+		for n := 1; n <= peekWindow; n++ {
+			head, _ := br.Peek(n)
+			if len(head) < n {
+				// EOF or read error before any decision byte: nothing to inspect.
+				return false
+			}
+			switch head[n-1] {
+			case ' ', '\t', '\r', '\n':
+				continue
+			case '{':
+				return true
+			default:
+				bi.logger.Debug("Skipping body inspection for non-object body")
+				return false
+			}
+		}
+		// The window is all whitespace. Keep looking, but only up to a fixed bound: a body that
+		// is still blank after that is not a JSON request, and handing unbounded whitespace to
+		// the streaming decoder makes it rescan the accumulated prefix on every short read.
+		if len(skipped)+peekWindow >= maxLeadingWhitespace {
+			bi.logger.Debug("Skipping body inspection for whitespace-padded body")
+			return false
+		}
+		head, _ := br.Peek(peekWindow)
+		skipped = append(skipped, head...)
+		if _, err := br.Discard(peekWindow); err != nil {
+			return false
+		}
+	}
+}
+
+// errReader returns err on every read.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// inspectLarge scans r.Body for the top-level "model" key using a TeeReader so every byte read
+// is captured for restoration, with token-level iteration that skips large nested values
+// without buffering them. This handles "messages" (with large base64 images) preceding "model".
+func (bi *BodyInspector) inspectLarge(r *http.Request, profile *domain.RequestProfile) {
+	// captured is a locally-allocated bytes.Buffer (not from a sync.Pool), so
+	// captured.Bytes() is safe to use directly without an extra copy - unlike the
+	// small-body path which must copy buffer.Bytes() to avoid pool aliasing
+	// once the deferred Reset()/Put() runs.
+	captured := &bytes.Buffer{}
+	origBody := r.Body
+	tee := io.TeeReader(io.LimitReader(origBody, modelScanSize), captured)
+
+	modelName := extractTopLevelModelFieldFromReader(tee)
+
+	// Restore body: bytes the decoder read (captured via TeeReader) + remaining original body.
+	// The decoder may have stopped before the limit, so origBody still holds the unconsumed tail.
+	// readCloser ensures Close() propagates to origBody to drain the connection and avoid leaks.
+	r.Body = readCloser{
+		Reader: io.MultiReader(bytes.NewReader(captured.Bytes()), origBody),
+		Closer: origBody,
+	}
+
+	if modelName != "" {
+		profile.ModelName = bi.normalizeModelName(modelName)
+		bi.logger.Debug("Extracted model name from large request body scan",
+			"model", profile.ModelName, "content_length", r.ContentLength)
+	} else {
+		bi.logger.Debug("Could not extract model name from large request body",
+			"content_length", r.ContentLength)
+	}
+}
+
 func (bi *BodyInspector) extractModelName(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
 
-	// Fast path: complete JSON — unmarshal directly.
+	// Fast path: complete JSON - unmarshal directly.
 	var req modelRequest
 	if err := json.Unmarshal(body, &req); err == nil && req.Model != "" {
 		return bi.normalizeModelName(req.Model)
@@ -179,7 +310,7 @@ func (bi *BodyInspector) extractModelName(body []byte) string {
 
 	// Fall back to flexible map-based extraction to handle non-standard formats.
 	// This only succeeds for complete, valid JSON bodies.
-	var data map[string]interface{}
+	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return ""
 	}
@@ -193,8 +324,8 @@ func (bi *BodyInspector) extractModelName(body []byte) string {
 	}
 
 	// Some APIs specify model per-message rather than at the request level
-	if messages, ok := data["messages"].([]interface{}); ok && len(messages) > 0 {
-		if firstMsg, ok := messages[0].(map[string]interface{}); ok {
+	if messages, ok := data["messages"].([]any); ok && len(messages) > 0 {
+		if firstMsg, ok := messages[0].(map[string]any); ok {
 			if model, ok := firstMsg["model"].(string); ok && model != "" {
 				return bi.normalizeModelName(model)
 			}
@@ -230,7 +361,7 @@ func extractTopLevelModelFieldFromReader(r io.Reader) string {
 
 		key, ok := keyTok.(string)
 		if !ok {
-			// Malformed JSON — key position must be a string.
+			// Malformed JSON - key position must be a string.
 			return ""
 		}
 
@@ -244,14 +375,14 @@ func extractTopLevelModelFieldFromReader(r io.Reader) string {
 			if err := json.Unmarshal(val, &modelStr); err == nil && modelStr != "" {
 				return modelStr
 			}
-			// Value wasn't a string — keep scanning.
+			// Value wasn't a string - keep scanning.
 			continue
 		}
 
 		// Skip the value for this key using token-level iteration so we never buffer
 		// a large nested value (e.g. a messages array containing base64 images).
 		if err := skipValueTokens(dec); err != nil {
-			// Truncated JSON or I/O error — stop scanning.
+			// Truncated JSON or I/O error - stop scanning.
 			return ""
 		}
 	}
@@ -269,11 +400,11 @@ func skipValueTokens(dec *json.Decoder) error {
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
-		// Scalar value (string, number, bool, null) — already consumed.
+		// Scalar value (string, number, bool, null) - already consumed.
 		return nil
 	}
 	if delim != '{' && delim != '[' {
-		// Unexpected closing delimiter at value position — treat as error.
+		// Unexpected closing delimiter at value position - treat as error.
 		return fmt.Errorf("unexpected closing delimiter %v", delim)
 	}
 	// Track open/close depth to handle arbitrarily nested structures.
@@ -295,10 +426,18 @@ func skipValueTokens(dec *json.Decoder) error {
 	return nil
 }
 
+// normalizeModelName preserves recognised alias spellings so routing can distinguish
+// case-only aliases; native model names retain their usual normalisation.
 func (bi *BodyInspector) normalizeModelName(model string) string {
 	model = strings.TrimSpace(model)
+	if bi.preserveModelNameCase != nil && bi.preserveModelNameCase(model) {
+		return model
+	}
 	model = strings.ToLower(model)
-	// Model aliasing and tag handling is delegated to the registry layer
+	// Only whitespace and case are normalised here. Tags are left alone on purpose:
+	// the registry applies Ollama's default tag (a bare "foo" is "foo:latest"), and only
+	// for Ollama-sourced models, after an exact lookup misses. Doing it here would hand
+	// every other platform a name it does not serve. Aliases are resolved in the handler.
 	return model
 }
 
@@ -315,7 +454,7 @@ func (bi *BodyInspector) detectRequiredCapabilities(body []byte) *domain.ModelCa
 		return nil
 	}
 
-	var data map[string]interface{}
+	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil
 	}
@@ -347,9 +486,9 @@ func (bi *BodyInspector) detectRequiredCapabilities(body []byte) *domain.ModelCa
 	}
 
 	// Check for vision requirements in messages
-	if messages, ok := data["messages"].([]interface{}); ok {
+	if messages, ok := data["messages"].([]any); ok {
 		for _, msg := range messages {
-			if msgMap, ok := msg.(map[string]interface{}); ok {
+			if msgMap, ok := msg.(map[string]any); ok {
 				// Check content for vision elements
 				if content, ok := msgMap["content"]; ok {
 					if bi.hasVisionContent(content) {
@@ -377,15 +516,15 @@ func (bi *BodyInspector) detectRequiredCapabilities(body []byte) *domain.ModelCa
 }
 
 // hasVisionContent checks if the content contains image data
-func (bi *BodyInspector) hasVisionContent(content interface{}) bool {
+func (bi *BodyInspector) hasVisionContent(content any) bool {
 	switch v := content.(type) {
 	case string:
 		// Simple text content, no vision
 		return false
-	case []interface{}:
+	case []any:
 		// Multi-modal content array
 		for _, item := range v {
-			if itemMap, ok := item.(map[string]interface{}); ok {
+			if itemMap, ok := item.(map[string]any); ok {
 				itemType, _ := itemMap["type"].(string)
 				if itemType == "image_url" || itemType == "image" {
 					return true
@@ -398,7 +537,7 @@ func (bi *BodyInspector) hasVisionContent(content interface{}) bool {
 				}
 			}
 		}
-	case map[string]interface{}:
+	case map[string]any:
 		// Check if it's an image object
 		if imgType, ok := v["type"].(string); ok && (imgType == "image_url" || imgType == "image") {
 			return true
@@ -408,7 +547,7 @@ func (bi *BodyInspector) hasVisionContent(content interface{}) bool {
 }
 
 // hasCodeGenerationHints checks for indicators that code generation is needed
-func (bi *BodyInspector) hasCodeGenerationHints(data map[string]interface{}) bool {
+func (bi *BodyInspector) hasCodeGenerationHints(data map[string]any) bool {
 	// Check for code-related parameters
 	if bi.hasCodeParameters(data) {
 		return true
@@ -419,7 +558,7 @@ func (bi *BodyInspector) hasCodeGenerationHints(data map[string]interface{}) boo
 }
 
 // hasCodeParameters checks for explicit code-related parameters
-func (bi *BodyInspector) hasCodeParameters(data map[string]interface{}) bool {
+func (bi *BodyInspector) hasCodeParameters(data map[string]any) bool {
 	if lang, ok := data["language"].(string); ok && lang != "" {
 		return true
 	}
@@ -430,23 +569,18 @@ func (bi *BodyInspector) hasCodeParameters(data map[string]interface{}) bool {
 }
 
 // hasCodeInSystemPrompt checks for code keywords in system prompts
-func (bi *BodyInspector) hasCodeInSystemPrompt(data map[string]interface{}) bool {
-	messages, ok := data["messages"].([]interface{})
+func (bi *BodyInspector) hasCodeInSystemPrompt(data map[string]any) bool {
+	messages, ok := data["messages"].([]any)
 	if !ok {
 		return false
 	}
 
-	for _, msg := range messages {
-		if bi.isSystemMessageWithCodeKeywords(msg) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(messages, bi.isSystemMessageWithCodeKeywords)
 }
 
 // isSystemMessageWithCodeKeywords checks if a message is a system message containing code keywords
-func (bi *BodyInspector) isSystemMessageWithCodeKeywords(msg interface{}) bool {
-	msgMap, ok := msg.(map[string]interface{})
+func (bi *BodyInspector) isSystemMessageWithCodeKeywords(msg any) bool {
+	msgMap, ok := msg.(map[string]any)
 	if !ok {
 		return false
 	}

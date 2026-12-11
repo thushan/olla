@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -13,21 +14,21 @@ type AliasEntry struct {
 
 // UnifiedModel represents the canonical model format with platform-agnostic naming
 type UnifiedModel struct {
-	LastSeen         time.Time              `json:"last_seen"`
-	MaxContextLength *int64                 `json:"max_context_length,omitempty"`
-	Metadata         map[string]interface{} `json:"metadata"`                     // Platform-specific extras
-	ID               string                 `json:"id"`                           // Canonical ID: {family}/{variant}:{size}-{quant}
-	Family           string                 `json:"family"`                       // Model family (e.g., phi, llama, qwen)
-	Variant          string                 `json:"variant"`                      // Version/variant (e.g., 4, 3.3, 3)
-	ParameterSize    string                 `json:"parameter_size"`               // Normalised size (e.g., 14.7b, 70.6b)
-	Quantization     string                 `json:"quantization"`                 // Normalised quantization (e.g., q4km, q3kl)
-	Format           string                 `json:"format"`                       // Model format (gguf, safetensors, etc.)
-	PromptTemplateID string                 `json:"prompt_template_id,omitempty"` // Associated prompt template
-	Aliases          []AliasEntry           `json:"aliases"`                      // All known aliases with source attribution
-	SourceEndpoints  []SourceEndpoint       `json:"source_endpoints"`             // Where this model is available
-	Capabilities     []string               `json:"capabilities"`                 // Inferred capabilities (chat, completion, vision)
-	ParameterCount   int64                  `json:"parameter_count"`              // Actual parameter count for sorting
-	DiskSize         int64                  `json:"disk_size"`                    // Total disk size across all endpoints
+	LastSeen         time.Time        `json:"last_seen"`
+	MaxContextLength *int64           `json:"max_context_length,omitempty"`
+	Metadata         map[string]any   `json:"metadata"`                     // Platform-specific extras
+	ID               string           `json:"id"`                           // Canonical ID: {family}/{variant}:{size}-{quant}
+	Family           string           `json:"family"`                       // Model family (e.g., phi, llama, qwen)
+	Variant          string           `json:"variant"`                      // Version/variant (e.g., 4, 3.3, 3)
+	ParameterSize    string           `json:"parameter_size"`               // Normalised size (e.g., 14.7b, 70.6b)
+	Quantization     string           `json:"quantization"`                 // Normalised quantization (e.g., q4km, q3kl)
+	Format           string           `json:"format"`                       // Model format (gguf, safetensors, etc.)
+	PromptTemplateID string           `json:"prompt_template_id,omitempty"` // Associated prompt template
+	Aliases          []AliasEntry     `json:"aliases"`                      // All known aliases with source attribution
+	SourceEndpoints  []SourceEndpoint `json:"source_endpoints"`             // Where this model is available
+	Capabilities     []string         `json:"capabilities"`                 // Inferred capabilities (chat, completion, vision)
+	ParameterCount   int64            `json:"parameter_count"`              // Actual parameter count for sorting
+	DiskSize         int64            `json:"disk_size"`                    // Total disk size across all endpoints
 }
 
 // SourceEndpoint represents where a unified model is available
@@ -38,6 +39,7 @@ type SourceEndpoint struct {
 	EndpointURL    string             `json:"-"` // Hidden from JSON output for security
 	EndpointName   string             `json:"endpoint_name"`
 	NativeName     string             `json:"native_name"` // Original name on this platform
+	Platform       string             `json:"-"`           // Platform that serves it (ollama, vllm, ...); scopes name rules such as the Ollama default tag
 	State          string             `json:"state"`       // loaded, not-loaded, etc.
 	ModelState     ModelState         `json:"model_state"` // New typed state
 	DiskSize       int64              `json:"disk_size"`
@@ -95,6 +97,81 @@ func (u *UnifiedModel) HasAlias(alias string) bool {
 		}
 	}
 	return false
+}
+
+// Clone returns a deep copy that shares no mutable memory with the receiver,
+// including nested Metadata maps and slices. The unifier catalog and the
+// registry publish *UnifiedModel pointers to lock-free readers, so every writer
+// must clone, mutate the clone and swap it in rather than touch a published model.
+func (u *UnifiedModel) Clone() *UnifiedModel {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	if u.MaxContextLength != nil {
+		v := *u.MaxContextLength
+		c.MaxContextLength = &v
+	}
+	if u.Aliases != nil {
+		c.Aliases = make([]AliasEntry, len(u.Aliases))
+		copy(c.Aliases, u.Aliases)
+	}
+	if u.Capabilities != nil {
+		c.Capabilities = make([]string, len(u.Capabilities))
+		copy(c.Capabilities, u.Capabilities)
+	}
+	if u.SourceEndpoints != nil {
+		c.SourceEndpoints = make([]SourceEndpoint, len(u.SourceEndpoints))
+		for i, se := range u.SourceEndpoints {
+			if se.StateInfo != nil {
+				info := *se.StateInfo
+				info.Metadata = cloneMetadataMap(se.StateInfo.Metadata)
+				se.StateInfo = &info
+			}
+			c.SourceEndpoints[i] = se
+		}
+	}
+	c.Metadata = cloneMetadataMap(u.Metadata)
+	return &c
+}
+
+func cloneMetadataMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneMetadataValue(v)
+	}
+	return out
+}
+
+// cloneMetadataValue copies the container types that metadata is known to carry
+// (the unifier keeps a map[string]bool under "platforms"). Scalars and unknown
+// types are shared, which is safe because nothing mutates them in place.
+func cloneMetadataValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return cloneMetadataMap(t)
+	case map[string]bool:
+		out := make(map[string]bool, len(t))
+		maps.Copy(out, t)
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(t))
+		maps.Copy(out, t)
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = cloneMetadataValue(e)
+		}
+		return out
+	case []string:
+		return append([]string(nil), t...)
+	default:
+		return v
+	}
 }
 
 // GetAliasStrings returns a slice of alias names for backward compatibility

@@ -10,7 +10,7 @@ import (
 )
 
 // funcName extracts the full symbol name of a function value.
-func funcName(f interface{}) string {
+func funcName(f any) string {
 	return runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name()
 }
 
@@ -93,7 +93,8 @@ func TestCreateOptimisedTransport_FieldsAreDistinct(t *testing.T) {
 // TestCreateOptimisedTransport_NoProxyFromEnvironment asserts that the Olla proxy
 // transport does NOT honour HTTP_PROXY/HTTPS_PROXY. Olla targets local
 // inference backends; routing credentialled requests through an outbound proxy
-// on plain HTTP is a credential-exposure risk. Health probes keep the env proxy.
+// on plain HTTP is a credential-exposure risk. Health probes and model discovery
+// follow the same policy.
 func TestCreateOptimisedTransport_NoProxyFromEnvironment(t *testing.T) {
 	t.Parallel()
 
@@ -215,7 +216,8 @@ func TestUpdateConfig_PreservesTimeouts(t *testing.T) {
 	original.MaxConnsPerHost = proxyconfig.OllaDefaultMaxConnsPerHost
 	original.MaxIdleConnsPerHost = proxyconfig.OllaDefaultMaxIdleConnsPerHost
 
-	svc := &Service{configuration: original}
+	svc := &Service{}
+	svc.configuration.Store(original)
 
 	// Use the same *Configuration type so we exercise the Olla type-assertion path.
 	updated := &Configuration{}
@@ -224,10 +226,46 @@ func TestUpdateConfig_PreservesTimeouts(t *testing.T) {
 
 	svc.UpdateConfig(updated)
 
-	if svc.configuration.ResponseHeaderTimeout != 120*time.Second {
-		t.Errorf("ResponseHeaderTimeout after UpdateConfig: want 120s, got %v", svc.configuration.ResponseHeaderTimeout)
+	got := svc.configuration.Load()
+	if got.ResponseHeaderTimeout != 120*time.Second {
+		t.Errorf("ResponseHeaderTimeout after UpdateConfig: want 120s, got %v", got.ResponseHeaderTimeout)
 	}
-	if svc.configuration.TLSHandshakeTimeout != 15*time.Second {
-		t.Errorf("TLSHandshakeTimeout after UpdateConfig: want 15s, got %v", svc.configuration.TLSHandshakeTimeout)
+	if got.TLSHandshakeTimeout != 15*time.Second {
+		t.Errorf("TLSHandshakeTimeout after UpdateConfig: want 15s, got %v", got.TLSHandshakeTimeout)
+	}
+}
+
+// TestUpdateConfig_ZeroValueOllaConfigResolvesOllaDefaults is the regression
+// test for F12. When config is concretely an *olla.Configuration, calling
+// GetReadTimeout()/GetStreamBufferSize() happens to resolve correctly even
+// unfixed (Go dispatches to OllaConfig's own zero-checking getter) - but it
+// bakes a concrete value into the raw field, discarding the fact the operator
+// left it unset. UpdateConfig now copies the raw field directly instead,
+// matching factory.go's raw copy for construction (F1) and preserving that
+// distinction for anything that inspects the raw config rather than going
+// through the getter. Both the raw field (still zero) and the effective
+// getter value (Olla's default) are asserted here.
+func TestUpdateConfig_ZeroValueOllaConfigResolvesOllaDefaults(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	svc.configuration.Store(&Configuration{})
+
+	// Zero-value *olla.Configuration - what a real hot-reload caller would
+	// send when the operator hasn't set stream_buffer_size/read_timeout.
+	svc.UpdateConfig(&Configuration{})
+
+	got := svc.configuration.Load()
+	if got.StreamBufferSize != 0 {
+		t.Errorf("raw StreamBufferSize after UpdateConfig = %d, want 0 (zero-preserved)", got.StreamBufferSize)
+	}
+	if got.ReadTimeout != 0 {
+		t.Errorf("raw ReadTimeout after UpdateConfig = %v, want 0 (zero-preserved)", got.ReadTimeout)
+	}
+	if got.GetStreamBufferSize() != proxyconfig.OllaDefaultStreamBufferSize {
+		t.Errorf("GetStreamBufferSize() after UpdateConfig = %d, want OllaDefaultStreamBufferSize (%d)", got.GetStreamBufferSize(), proxyconfig.OllaDefaultStreamBufferSize)
+	}
+	if got.GetReadTimeout() != proxyconfig.OllaDefaultReadTimeout {
+		t.Errorf("GetReadTimeout() after UpdateConfig = %v, want OllaDefaultReadTimeout (%v)", got.GetReadTimeout(), proxyconfig.OllaDefaultReadTimeout)
 	}
 }

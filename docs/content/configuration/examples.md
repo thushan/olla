@@ -18,7 +18,7 @@ server:
   port: 40114
 
 proxy:
-  engine: "sherpa"
+  engine: "olla"
   load_balancer: "priority"
 
 discovery:
@@ -48,7 +48,7 @@ server:
   request_logging: true
 
 proxy:
-  engine: "sherpa"
+  engine: "olla"
   profile: "auto"
   load_balancer: "priority"
   connection_timeout: 30s
@@ -95,7 +95,6 @@ model_registry:
       discovery_timeout: 5s
       discovery_refresh_on_miss: false
   unification:
-    enabled: true
     stale_threshold: 24h
     cleanup_interval: 10m
 
@@ -199,7 +198,6 @@ model_registry:
       discovery_timeout: 2s
       discovery_refresh_on_miss: false
   unification:
-    enabled: true
     stale_threshold: 1h  # More aggressive cleanup
     cleanup_interval: 5m
 
@@ -267,7 +265,6 @@ model_registry:
       discovery_timeout: 10s
       discovery_refresh_on_miss: true  # Auto-refresh in dev
   unification:
-    enabled: true
     stale_threshold: 1h
     cleanup_interval: 5m
 
@@ -330,7 +327,7 @@ discovery:
       # Generic OpenAI-compatible endpoint (local or self-hosted)
       - url: "http://localai-server:8080"
         name: "localai-backup"
-        type: "openai-compatible"  # or "openai" — both are accepted aliases
+        type: "openai-compatible"  # or "openai" - both are accepted aliases
         priority: 10  # Low priority fallback
         health_check_url: "/v1/models"
 
@@ -344,7 +341,6 @@ model_registry:
       discovery_timeout: 2s
       discovery_refresh_on_miss: false
   unification:
-    enabled: true
     stale_threshold: 12h
     cleanup_interval: 15m
 ```
@@ -373,7 +369,7 @@ discovery:
       # Docker Model Runner with base path
       - url: "http://docker-runner:8080/api/models/llama"
         name: "docker-llama"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true  # Preserves /api/models/llama
         priority: 100
         health_check_url: "/api/models/llama/health"
@@ -381,7 +377,7 @@ discovery:
       # Another model on the same server
       - url: "http://docker-runner:8080/api/models/mistral"
         name: "docker-mistral"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true  # Preserves /api/models/mistral
         priority: 90
         health_check_url: "/api/models/mistral/health"
@@ -398,14 +394,14 @@ discovery:
       # API Gateway with path routing
       - url: "http://api.internal/llm/prod/v1"
         name: "gateway-prod"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true  # Keep /llm/prod/v1 prefix
         priority: 100
 
       # Development endpoint
       - url: "http://api.internal/llm/dev/v1"
         name: "gateway-dev"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true  # Keep /llm/dev/v1 prefix
         priority: 50
 ```
@@ -422,7 +418,7 @@ discovery:
       # Chat service
       - url: "http://services:8080/chat/api"
         name: "chat-service"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true
         priority: 100
         model_filter:
@@ -431,7 +427,7 @@ discovery:
       # Code generation service
       - url: "http://services:8080/code/api"
         name: "code-service"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true
         priority: 100
         model_filter:
@@ -440,7 +436,7 @@ discovery:
       # Embedding service
       - url: "http://services:8080/embeddings/api"
         name: "embedding-service"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         preserve_path: true
         priority: 100
         model_filter:
@@ -496,7 +492,7 @@ discovery:
       # Custom relative paths
       - url: "http://backend:9000/inference/"
         name: "custom-backend"
-        type: "openai-compatible"  # or "openai" — accepted alias
+        type: "openai-compatible"  # or "openai" - accepted alias
         health_check_url: "/status"      # -> http://backend:9000/inference/status
         model_url: "/api/v1/models"      # -> http://backend:9000/inference/api/v1/models
 ```
@@ -642,7 +638,7 @@ server:
   port: 40114
 
 proxy:
-  engine: "sherpa"
+  engine: "olla"
   load_balancer: "priority"
 
 discovery:
@@ -726,7 +722,6 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
-    enabled: true
     stale_threshold: 30m  # Faster detection of failures
     cleanup_interval: 2m
 
@@ -756,9 +751,6 @@ proxy:
 
 discovery:
   type: "static"
-  health_check:
-    initial_delay: 1s  # Quick startup checks
-  
   model_discovery:
     enabled: true  # Auto-discover models
     interval: 5m
@@ -794,7 +786,6 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
-    enabled: true
     stale_threshold: 1h  # Quick cleanup of stale models
     cleanup_interval: 5m
 
@@ -824,7 +815,7 @@ server:
   port: 40114
 
 proxy:
-  engine: "sherpa"
+  engine: "olla"
   load_balancer: "priority"
   # Only load profiles that support embeddings
   profile_filter:
@@ -1033,7 +1024,7 @@ discovery:
   type: "static"
   static:
     endpoints:
-      # SGLang does not have native Anthropic support - uses translation
+      # SGLang v0.5.9+ has native Anthropic support, but passthrough_enabled: false forces translation
       - url: "http://localhost:30000"
         name: "sglang-server"
         type: "sglang"
@@ -1054,7 +1045,8 @@ Example showing environment variable overrides:
 # Set via environment variables
 export OLLA_SERVER_PORT=8080
 export OLLA_PROXY_ENGINE=olla
-export OLLA_LOG_LEVEL=debug
+export OLLA_LOGGING_LEVEL=debug   # runtime log level (overrides logging.level in YAML)
+# OLLA_LOG_LEVEL sets the bootstrap-only logger active before the config file loads
 
 # Minimal config.yaml
 ```

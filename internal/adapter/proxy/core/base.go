@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -54,9 +55,6 @@ type BaseProxyComponents struct {
 	EventBus         *eventbus.EventBus[ProxyEvent]
 
 	Stats ProxyStats
-
-	// Atomic counters for request tracking
-	totalRequests atomic.Int64
 }
 
 // NewBaseProxyComponents creates a new BaseProxyComponents instance
@@ -79,25 +77,53 @@ func NewBaseProxyComponents(
 
 // IncrementRequests increments the total request counter
 func (b *BaseProxyComponents) IncrementRequests() {
-	b.totalRequests.Add(1)
 	atomic.AddInt64(&b.Stats.TotalRequests, 1)
 }
 
-// RecordSuccess records a successful request
-func (b *BaseProxyComponents) RecordSuccess(endpoint *domain.Endpoint, latency int64, bytes int64) {
+// RecordSuccess records a successful request. modelName is the resolved
+// model this request targeted (stats.Model at the call site) - when non-empty
+// it also feeds StatsCollector.RecordModelRequest alongside the per-endpoint
+// RecordRequest, so /internal/stats/models has data to report. Guarded on
+// modelName != "" the same way the deprecated proxy_olla.go once did (see
+// git show ed93e9a^ - RecordModelRequest lost its only callers when that file
+// was deleted and has been dark ever since).
+func (b *BaseProxyComponents) RecordSuccess(endpoint *domain.Endpoint, modelName string, latency int64, bytes int64) {
 	b.Stats.RecordSuccess(latency)
 
 	if b.StatsCollector != nil && endpoint != nil {
-		b.StatsCollector.RecordRequest(endpoint, "success", time.Duration(latency)*time.Millisecond, bytes)
+		duration := time.Duration(latency) * time.Millisecond
+		b.StatsCollector.RecordRequest(endpoint, "success", duration, bytes)
+		if modelName != "" {
+			b.StatsCollector.RecordModelRequest(modelName, endpoint, "success", duration, bytes)
+		}
 	}
 }
 
-// RecordFailure records a failed request
-func (b *BaseProxyComponents) RecordFailure(ctx context.Context, endpoint *domain.Endpoint, duration time.Duration, err error) {
+// RecordFailure records a failed request. See RecordSuccess for the
+// modelName contract.
+func (b *BaseProxyComponents) RecordFailure(ctx context.Context, endpoint *domain.Endpoint, modelName string, duration time.Duration, err error) {
+	b.recordFailure(ctx, endpoint, modelName, duration, 0, err)
+}
+
+// RecordUpstreamError records a response the backend answered with a 5xx.
+// The round trip worked and the body was relayed to the client unchanged, but
+// the backend failed the request, so it counts as a failure rather than a
+// success. Only 5xx: a 4xx (429 included) is the caller's problem, the same
+// line the WARN on "Request completed" draws. bytes still counts towards
+// traffic because it was sent to the client. Counting only - retry, failover
+// and the circuit breaker do not look at this.
+func (b *BaseProxyComponents) RecordUpstreamError(ctx context.Context, endpoint *domain.Endpoint, modelName string, statusCode int, duration time.Duration, bytes int64) {
+	b.recordFailure(ctx, endpoint, modelName, duration, bytes, fmt.Errorf("%w: HTTP %d", ErrUpstreamServerError, statusCode))
+}
+
+func (b *BaseProxyComponents) recordFailure(ctx context.Context, endpoint *domain.Endpoint, modelName string, duration time.Duration, bytes int64, err error) {
 	b.Stats.RecordFailure()
 
 	if b.StatsCollector != nil && endpoint != nil {
-		b.StatsCollector.RecordRequest(endpoint, "error", duration, 0)
+		b.StatsCollector.RecordRequest(endpoint, "error", duration, bytes)
+		if modelName != "" {
+			b.StatsCollector.RecordModelRequest(modelName, endpoint, "error", duration, bytes)
+		}
 	}
 
 	// Publish error event (non-blocking)

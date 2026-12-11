@@ -15,8 +15,8 @@ Complete reference for all Olla configuration options.
 >   port: 40114
 > 
 > proxy:
->   engine: "sherpa"
->   load_balancer: "priority"
+>   engine: "olla"
+>   load_balancer: "least-connections"
 > 
 > discovery:
 >   model_discovery:
@@ -29,7 +29,7 @@ Complete reference for all Olla configuration options.
 > ```
 > **Minimal Setup**: Olla starts with sensible defaults - just run `olla` and it works!
 > 
-> **Environment Variables**: All settings support `OLLA_` prefix (e.g., `OLLA_SERVER_PORT=8080`)
+> **Environment Variables**: A curated set of settings support `OLLA_` env var overrides (e.g., `OLLA_SERVER_PORT=8080`). See [Environment Variables](#environment-variables) for the full list.
 
 ## Configuration Structure
 
@@ -51,7 +51,7 @@ HTTP server and security settings.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `host` | string | `"localhost"` | Network interface to bind |
+| `host` | string | `"localhost"` | Network interface to bind. IPv6 literals may be written bare (`::`, `::1`) or bracketed (`[::]`) |
 | `port` | int | `40114` | TCP port to listen on |
 | `request_logging` | bool | `true` | Enable request logging |
 
@@ -97,21 +97,34 @@ Example:
 ```yaml
 server:
   request_limits:
-    max_body_size: 104857600    # 100MB
-    max_header_size: 1048576     # 1MB
+    max_body_size: 52428800     # 50MB (typical production value)
+    max_header_size: 524288     # 512KB
 ```
 
 ### Rate Limits {#rate-limiting}
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `rate_limits.global_requests_per_minute` | int | `1000` | Global rate limit (0=disabled) |
-| `rate_limits.per_ip_requests_per_minute` | int | `100` | Per-IP rate limit (0=disabled) |
-| `rate_limits.health_requests_per_minute` | int | `1000` | Health endpoint limit |
+| `rate_limits.global_requests_per_minute` | int | `1000` | Limit across all clients combined (0 disables the global limit only) |
+| `rate_limits.per_ip_requests_per_minute` | int | `100` | Limit for each client IP (0 disables the per-IP limit only) |
+| `rate_limits.health_requests_per_minute` | int | `1000` | Not applied: health endpoints are not rate limited |
 | `rate_limits.burst_size` | int | `50` | Token bucket burst size |
 | `rate_limits.cleanup_interval` | duration | `5m` | Rate limiter cleanup |
 | `rate_limits.trust_proxy_headers` | bool | `false` | Trust X-Forwarded-For |
 | `rate_limits.trusted_proxy_cidrs` | []string | `["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]` | Trusted proxy CIDRs |
+
+Rate limits apply to proxied requests and to the Anthropic translator routes:
+
+| Rate limited | Not rate limited |
+|--------------|------------------|
+| `/olla/proxy/` | `/internal/*` (health, status, stats, process, metrics) and `/version` |
+| Requests forwarded to a backend through the provider prefixes, such as `/olla/ollama/`, `/olla/vllm/` and `/olla/openai/` | `/olla/models` and `/olla/models/{id}` |
+| Ollama `GET /olla/ollama/api/ps` | Model listings Olla builds itself, such as `/olla/proxy/v1/models` and the provider `/v1/models` routes |
+| `/olla/anthropic/v1/messages`, `/olla/anthropic/v1/messages/count_tokens` and `/olla/anthropic/v1/models` | `/olla/ollama/api/show` and the unsupported Ollama model-management stubs (`pull`, `push`, `create`, `copy`, `delete`) |
+
+The request size limits cover the same routes. A translator registered later is covered the same way, and translator routes answer a rejection in the translator's own error format. See [Rate Limit Best Practices](practices/rate-limits.md) for sizing.
+
+The global and per-IP limits are independent. Setting one to `0` turns off only that limit; the other keeps applying, so to disable rate limiting entirely set both to `0`. A request is checked against its client's per-IP limit first, and only a request that passes it counts against the global limit, so one client over its own limit cannot use up the global allowance and starve the others. A request rejected by the global limit returns `429` with `X-RateLimit-Limit` set to the global value and a `Retry-After` based on when the global bucket refills.
 
 Example:
 
@@ -166,9 +179,9 @@ Proxy engine and request handling settings.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `engine` | string | `"sherpa"` | Proxy engine (`sherpa` or `olla`) |
+| `engine` | string | `"olla"` | Proxy engine (`olla` or `sherpa`; `sherpa` is in maintenance mode) |
 | `profile` | string | `"auto"` | Proxy profile (`auto`, `streaming`, `standard`) |
-| `load_balancer` | string | `"priority"` | Load balancer strategy |
+| `load_balancer` | string | `"least-connections"` | Load balancer strategy (`round-robin`, `least-connections`, `priority`) |
 
 Example:
 
@@ -183,10 +196,10 @@ proxy:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `connection_timeout` | duration | `30s` | Backend connection timeout |
+| `connection_timeout` | duration | `60s` | Backend connection timeout |
 | `connection_keep_alive` | duration | `30s` | TCP keep-alive interval for backend connections |
-| `response_timeout` | duration | `10m` | Response timeout |
-| `read_timeout` | duration | `120s` | Read timeout |
+| `response_timeout` | duration | `15m` | Response timeout |
+| `read_timeout` | duration | `10m` | Read timeout |
 | `response_header_timeout` | duration | `30s` | Max wait for the backend's first response header. Raise it for backends that load models on demand (e.g. Lemonade), where the first request blocks until the model is resident and the 30s default would abort the cold start. |
 | `tls_handshake_timeout` | duration | `10s` | Maximum time allowed for a TLS handshake with a backend |
 
@@ -204,26 +217,50 @@ proxy:
 
 ### Retry Behaviour
 
-As of v0.0.16, the retry mechanism is automatic and built-in for connection failures. When a connection error occurs (e.g., connection refused, network unreachable, timeout), Olla will automatically:
+When a connection to a backend fails (refused, reset, closed before replying, network unreachable, DNS), Olla marks that endpoint unhealthy and retries the request on the next eligible endpoint. This is the same for both engines and for the Anthropic routes. The `proxy.retry` block controls it:
 
-1. Mark the failed endpoint as unhealthy
-2. Try the next available healthy endpoint 
-3. Continue until a successful connection is made or all endpoints have been tried
-4. Use exponential backoff for unhealthy endpoints to prevent overwhelming them
+```yaml
+proxy:
+  retry:
+    enabled: true
+    max_attempts: 0
+    non_idempotent: true
+```
 
-**Note**: The fields `max_retries` and `retry_backoff` that may still appear in the configuration are deprecated and ignored. The retry behaviour is now automatic and cannot be configured.
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `retry.enabled` | boolean | `true` | `false` makes every request a single attempt with no failover |
+| `retry.max_attempts` | integer | `0` | Attempts per request, counting the first. `0` tries every eligible endpoint once; `N` caps it at `N` (never more than the eligible endpoints). Negative values are rejected at startup and by `--validate-config` |
+| `retry.non_idempotent` | boolean | `true` | When `false`, a POST, PATCH or DELETE is not replayed on another endpoint after a connection failure; GET, HEAD and OPTIONS still are |
+
+The defaults are Olla's behaviour with no `retry:` block. Each field also has an environment variable: `OLLA_PROXY_RETRY_ENABLED`, `OLLA_PROXY_RETRY_MAX_ATTEMPTS` and `OLLA_PROXY_RETRY_NON_IDEMPOTENT`.
+
+What does and does not fail over:
+
+- **Fails over:** a connection error before any response was received. The failed endpoint is marked unhealthy even when the policy stops the request failing over, because the connection genuinely failed.  The exception is an EOF on a reused keep-alive connection (a backend closing an idle pooled connection as the request is sent): it fails over but the endpoint is not marked unhealthy.
+- **Also skipped past:** an endpoint whose circuit breaker is open (Olla engine). It was never contacted, so `non_idempotent: false` does not stop this and it does not use up an attempt, even with `enabled: false`.
+- **Never retried:** a request once any part of the response has reached the client, whatever the method. The client would otherwise receive one backend's partial output followed by another's.
+- **Mid-stream failure:** if the backend dies after part of the response reached the client, Olla ends the response with an error event in the format the client is already reading, then drops the connection, so the client's read fails instead of finishing cleanly. OpenAI-style streams get a final `data: {"error":{...}}` event, Anthropic routes an `event: error` event, and Ollama NDJSON streams a `{"error":"..."}` line. Plain JSON bodies get no extra bytes, only the dropped connection, and a response that declares a `Content-Length` with too few bytes left for the event gets no event either. No `[DONE]` or `message_stop` follows. A client that disconnects itself is not treated as a failure.
+- **Does not fail over:** timeouts (dial, TLS handshake, response header or read) and HTTP error statuses such as 5xx and 429. The client receives the failure as is.
+- A setup with a single eligible endpoint never fails over.
+
+A POST that the backend read before the connection dropped (for example a backend that crashes after accepting a long prompt) is replayed on the next endpoint by default, so the prompt may run twice. Set `non_idempotent: false` if that matters more than availability.
+
+With sticky sessions on, a failover moves the session's pin to the endpoint that served the request; with `enabled: false` there is no failover and so no re-pin within the request, except that an open circuit breaker on the pinned endpoint can still move the pin to another endpoint.
+
+**Deprecated:** `proxy.max_retries` and `proxy.retry_backoff` are still parsed but do nothing, and Olla logs a warning at startup when either is set to a non-zero value (an explicit `0` cannot be told from unset). They are not mapped onto `proxy.retry`; set that block instead. They will be removed in v0.1.0.
 
 ### Streaming Settings
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `stream_buffer_size` | int | `8192` | Stream buffer size (bytes) |
+| `stream_buffer_size` | int | unset (engine default: Olla 64KiB, Sherpa 8KiB) | Stream buffer size (bytes) |
 
 Example:
 
 ```yaml
 proxy:
-  stream_buffer_size: 8192
+  # stream_buffer_size: 8192  # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
 ```
 
 ### Profile Filtering
@@ -301,13 +338,13 @@ discovery:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `static.endpoints[].url` | string | Yes | Endpoint base URL |
+| `static.endpoints[].url` | string | Yes | Endpoint base URL: an absolute `http://` or `https://` URL with a host, no `@` or `%40` (credentials go in `auth`) |
 | `static.endpoints[].name` | string | Yes | Unique endpoint name |
-| `static.endpoints[].type` | string | Yes | Backend type (`ollama`, `lm-studio`, `llamacpp`, `vllm`, `sglang`, `lemonade`, `litellm`, `openai-compatible`). `openai` is accepted as an alias for `openai-compatible`. |
+| `static.endpoints[].type` | string | Yes | Backend type (`ollama`, `lm-studio`, `llamacpp`, `vllm`, `vllm-mlx`, `sglang`, `lemonade`, `litellm`, `lmdeploy`, `docker-model-runner`, `omlx`, `rapid-mlx`, `text-embeddings-inference`, `openai-compatible`). `openai` is accepted as an alias for `openai-compatible`. |
 | `static.endpoints[].priority` | int | No | Selection priority (higher=preferred, default: `100`) |
 | `static.endpoints[].preserve_path` | bool | No | Preserve base path in URL when proxying (default: `false`) |
-| `static.endpoints[].health_check_url` | string | No | Health check path (optional, uses profile default if not specified) |
-| `static.endpoints[].model_url` | string | No | Model discovery path (optional, uses profile default if not specified) |
+| `static.endpoints[].health_check_url` | string | No | Health check path (optional, uses profile default if not specified); a path starting with exactly one leading `/` or an absolute `http(s)://` URL, no `@` or `%40` |
+| `static.endpoints[].model_url` | string | No | Model discovery path (optional, uses profile default if not specified); a path starting with exactly one leading `/` or an absolute `http(s)://` URL, no `@` or `%40` |
 | `static.endpoints[].check_interval` | duration | No | Health check interval (default: `5s`) |
 | `static.endpoints[].check_timeout` | duration | No | Health check timeout (default: `2s`) |
 | `static.endpoints[].model_filter` | object | No | Model filtering for this endpoint |
@@ -437,10 +474,11 @@ When `preserve_path` is `true`, Olla preserves the base path:
 
 **When to Use Path Preservation:**
 
-- Docker Model Runner endpoints with base paths
 - APIs deployed behind path-based routers
 - Services that require specific URL structures
 - Multi-service endpoints using path differentiation
+
+Docker Model Runner's shipped profile does not require `preserve_path`: use pathless endpoint URLs such as `http://localhost:12434`, and the profile forwards DMR routes such as `/engines/v1/chat/completions` and `/anthropic/v1/messages` unchanged.
 
 Example:
 
@@ -479,11 +517,10 @@ discovery:
         health_check_url: "http://monitoring.local:9090/health/ollama"
         # Absolute URL used as-is
 
-      # Docker Model Runner with base path
-      - url: "http://localhost:8080/api/models/llama"
-        name: "docker-llama"
-        type: "openai-compatible"  # or "openai" — accepted alias
-        preserve_path: true  # Keep /api/models/llama in requests
+      # Docker Model Runner - pathless base URL, profile routes handle /engines/...
+      - url: "http://localhost:12434"
+        name: "docker-model-runner"
+        type: "docker-model-runner"
 
       # Endpoint with model filtering
       - url: "http://remote:11434"
@@ -503,10 +540,22 @@ discovery:
 |-------|------|---------|-------------|
 | `model_discovery.enabled` | bool | `true` | Enable model discovery |
 | `model_discovery.interval` | duration | `5m` | Discovery interval |
-| `model_discovery.timeout` | duration | `30s` | Discovery timeout |
+| `model_discovery.timeout` | duration | `30s` | Time budget for one endpoint's discovery, retries included |
 | `model_discovery.concurrent_workers` | int | `5` | Parallel workers |
-| `model_discovery.retry_attempts` | int | `3` | Retry attempts |
-| `model_discovery.retry_backoff` | duration | `1s` | Retry backoff |
+| `model_discovery.retry_attempts` | int | `3` | Extra attempts after a failed model fetch from an endpoint (`0` disables retries) |
+| `model_discovery.retry_backoff` | duration | `1s` | Wait before the first retry (must be 0 or more); doubles for each further retry, capped at 30s |
+
+Retries cover transient failures only: connection errors, timeouts, 5xx responses and
+truncated bodies. A 4xx response, an unparseable listing or a listing over the 10MB cap fails
+straight away, since asking again moments later returns the same thing. The first attempt, the
+retries and the waits between them all share one `timeout`, so a discovery cycle (including the
+pass that runs before startup completes) never takes longer than `timeout` per endpoint, however
+many retries are set. A request that itself times out leaves nothing to retry with, and a retry
+whose wait would outlast the remaining time is skipped. A cycle that ends in a retryable failure
+counts as **one** failure towards the endpoint's five-failure cooldown, so a brief outage does not
+pause discovery for minutes. A 4xx response is not retried and pauses the endpoint for the cooldown
+straight away, as before. The discovery client's own failed-request metric counts every attempt, so it can
+exceed the cooldown's count. Stopping Olla mid-retry is not counted as a failure.
 
 Example:
 
@@ -580,44 +629,21 @@ model_registry:
 
 ### Unification Settings
 
+Unification itself is toggled by `model_registry.enable_unifier` (see [Model Registry Configuration](#model-registry-configuration) above), not by anything under `unification:`. The `unification` block only tunes stale-model cleanup, and only takes effect when the unifier is enabled.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `unification.enabled` | bool | `true` | Enable unification |
-| `unification.stale_threshold` | duration | `24h` | Model retention time |
-| `unification.cleanup_interval` | duration | `5m` | Cleanup frequency |
-| `unification.cache_ttl` | duration | `10m` | Cache TTL |
+| `unification.stale_threshold` | duration | `24h` | How long to retain a model after it was last seen |
+| `unification.cleanup_interval` | duration | `10m` | How often to evict stale models |
 
 Example:
 
 ```yaml
 model_registry:
+  enable_unifier: true
   unification:
-    enabled: true
     stale_threshold: 12h
     cleanup_interval: 15m
-    cache_ttl: 10m
-```
-
-### Custom Unification Rules
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `unification.custom_rules[].platform` | string | Platform to apply rules |
-| `unification.custom_rules[].name_patterns` | map | Name pattern mappings |
-| `unification.custom_rules[].family_overrides` | map | Family overrides |
-
-Example:
-
-```yaml
-model_registry:
-  unification:
-    custom_rules:
-      - platform: "ollama"
-        name_patterns:
-          "llama3.*": "llama3"
-          "mistral.*": "mistral"
-        family_overrides:
-          "llama3": "meta-llama"
 ```
 
 ## Model Aliases Configuration
@@ -647,40 +673,9 @@ model_aliases:
 ```
 
 !!! note
-    Alias names take priority over standard model routing. If no endpoints are found for the alias, Olla falls back to standard routing using the alias name as a regular model name. See [Model Aliases](../concepts/model-aliases.md) for details.
+    Alias names take priority over standard model routing. If no endpoints are found for the alias, Olla falls back to standard routing using the alias name as a regular model name, honouring the configured routing strategy. Under `strict` (the default) an alias whose targets are all unavailable is rejected (`404`/`503`), not proxied to a compatible-but-wrong backend. See [Model Aliases](../concepts/model-aliases.md) for details.
 
-## Routing Configuration
-
-Model routing strategy settings for handling requests when models aren't available on all endpoints.
-
-### Model Routing Strategy
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `routing.model_routing.type` | string | `"strict"` | Routing strategy (`strict`, `optimistic`, `discovery`) |
-| `routing.model_routing.options.fallback_behavior` | string | `"compatible_only"` | Fallback behavior (`compatible_only`, `all`, `none`) |
-| `routing.model_routing.options.discovery_refresh_on_miss` | bool | `false` | Refresh discovery when model not found |
-| `routing.model_routing.options.discovery_timeout` | duration | `2s` | Discovery refresh timeout |
-
-#### Strategy Types
-
-- **`strict`**: Only routes to endpoints known to have the model
-- **`optimistic`**: Falls back to healthy endpoints when model not found
-- **`discovery`**: Refreshes model discovery before routing decisions
-
-Example:
-
-```yaml
-routing:
-  model_routing:
-    type: strict
-    options:
-      fallback_behavior: compatible_only
-      discovery_refresh_on_miss: false
-      discovery_timeout: 2s
-```
-
-### Response Headers
+## Routing Response Headers
 
 Routing decisions are exposed via response headers:
 
@@ -689,6 +684,8 @@ Routing decisions are exposed via response headers:
 | `X-Olla-Routing-Strategy` | Strategy used (strict/optimistic/discovery) |
 | `X-Olla-Routing-Decision` | Action taken (routed/fallback/rejected) |
 | `X-Olla-Routing-Reason` | Human-readable reason for decision |
+
+The routing strategy itself is configured under `model_registry.routing_strategy`. See [Model Registry Configuration](#model-registry-configuration) above.
 
 ## Translators Configuration
 
@@ -806,6 +803,15 @@ Log levels:
 - `warn`: Warning conditions
 - `error`: Error conditions only
 
+An invalid `level`, `format` or `output` value is a config mistake, not a reason to fail startup: Olla logs a warning and falls back to the default for that field.
+
+!!! note "Interactive terminals always get pretty output"
+    On an interactive terminal (TTY), Olla always renders coloured/aligned text logs, regardless of `logging.format` in the config file. This is so a developer running `olla` locally doesn't see JSON just because `config.yaml` sets `format: "json"` for production. Off a TTY (piped output, Docker, a service manager), the configured format applies as written.
+
+    Setting the `OLLA_LOGGING_FORMAT` environment variable overrides this in both directions - it forces its value everywhere, TTY or not.
+
+`logging.output: "file"` adds a rotated file handler (see `OLLA_LOG_DIR`, `OLLA_LOG_SIZE_MB`, `OLLA_LOG_MAX_BACKUPS`, `OLLA_LOG_MAX_AGE_DAYS` in [Environment Variables](#environment-variables)) alongside stdout; it does not replace stdout output. There is no `OLLA_LOGGING_OUTPUT` environment variable - `output` is YAML-only.
+
 ## Engineering Configuration
 
 Debug and development features.
@@ -830,29 +836,107 @@ When enabled, displays:
 
 ## Environment Variables
 
-All configuration can be overridden via environment variables.
+Only the variables listed below are recognised. They are each hand-mapped in `internal/config/config.go`; arbitrary `OLLA_*` names are **not** auto-derived from YAML paths. Anything you set that isn't in this list will be silently ignored.
 
-Pattern: `OLLA_<SECTION>_<KEY>` in uppercase with underscores.
+When set, an environment variable overrides the value loaded from the YAML config.
 
-Examples:
+### Bootstrap and Runtime (read in `main.go`)
+
+These control startup behaviour and are read before the YAML config is loaded.
+
+| Variable | Default | Description |
+|---|---|---|
+| `OLLA_CONFIG_FILE` | _(unset)_ | Path to a YAML config file. CLI flags `-c` / `--config` take precedence. |
+| `OLLA_ENABLE_PROFILER` | `false` | When `true`, starts a pprof server on `localhost:19841` (`/debug/pprof/`). Same effect as `--profile`. |
+| `OLLA_SHOW_VERSION` | `false` | When `true`, prints the full version banner and exits. Same effect as `--version`. |
+| `OLLA_LOG_LEVEL` | `info` | Logger level (`debug`, `info`, `warn`, `error`) for the bootstrap logger only. Active before the YAML config is parsed. Use `OLLA_LOGGING_LEVEL` to set the level for the runtime logger after config load. |
+| `OLLA_PRETTY_LOGS` | `true` | When `true`, renders structured logs with colour and aligned columns. Set `false` for plain JSON-friendly output in CI/containers. |
+| `OLLA_FILE_OUTPUT` | `true` | When `true`, also writes logs to rotating files under `OLLA_LOG_DIR`. |
+| `OLLA_LOG_DIR` | `./logs` | Directory for rotated log files. Created on demand. |
+| `OLLA_LOG_SIZE_MB` | `1` | Maximum size of each log file before rotation, in megabytes. |
+| `OLLA_LOG_MAX_BACKUPS` | `7` | Number of rotated log files to keep. |
+| `OLLA_LOG_MAX_AGE_DAYS` | `14` | Maximum age in days for rotated log files before they're pruned. |
+| `OLLA_THEME` | `default` | Console theme name. Affects coloured output of the styled logger. |
+
+`--validate-config` has no environment variable equivalent - it's a CLI flag only. See [Validating configuration](#validating-configuration) below.
+
+### Server
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_SERVER_HOST` | `server.host` | |
+| `OLLA_SERVER_PORT` | `server.port` | |
+| `OLLA_SERVER_READ_TIMEOUT` | `server.read_timeout` | Go duration string. |
+| `OLLA_SERVER_READ_HEADER_TIMEOUT` | `server.read_header_timeout` | Go duration string. Guards against Slowloris; defaults to `10s`. |
+| `OLLA_SERVER_WRITE_TIMEOUT` | `server.write_timeout` | Keep at `0s` for streaming. |
+| `OLLA_SERVER_MAX_BODY_SIZE` | `server.request_limits.max_body_size` | Bytes. |
+| `OLLA_SERVER_MAX_HEADER_SIZE` | `server.request_limits.max_header_size` | Bytes. |
+| `OLLA_SERVER_GLOBAL_RATE_LIMIT` | `server.rate_limits.global_requests_per_minute` | |
+| `OLLA_SERVER_PER_IP_RATE_LIMIT` | `server.rate_limits.per_ip_requests_per_minute` | |
+| `OLLA_SERVER_RATE_BURST_SIZE` | `server.rate_limits.burst_size` | |
+| `OLLA_SERVER_HEALTH_RATE_LIMIT` | `server.rate_limits.health_requests_per_minute` | |
+| `OLLA_SERVER_RATE_CLEANUP_INTERVAL` | `server.rate_limits.cleanup_interval` | |
+| `OLLA_SERVER_TRUST_PROXY_HEADERS` | `server.rate_limits.trust_proxy_headers` | `true`/`false`. |
+| `OLLA_SERVER_TRUSTED_PROXY_CIDRS` | `server.rate_limits.trusted_proxy_cidrs` | Comma-separated CIDRs. |
+| `OLLA_SERVER_CORS_ENABLED` | `server.cors.enabled` | `true`/`false`. |
+| `OLLA_SERVER_CORS_ALLOWED_ORIGINS` | `server.cors.allowed_origins` | Comma-separated origin URLs. No surrounding spaces. |
+| `OLLA_SERVER_CORS_ALLOWED_METHODS` | `server.cors.allowed_methods` | Comma-separated HTTP methods. |
+| `OLLA_SERVER_CORS_ALLOWED_HEADERS` | `server.cors.allowed_headers` | Comma-separated header names. |
+| `OLLA_SERVER_CORS_EXPOSED_HEADERS` | `server.cors.exposed_headers` | Comma-separated header names. Empty = auto-expose `X-Olla-*` set. |
+| `OLLA_SERVER_CORS_ALLOW_CREDENTIALS` | `server.cors.allow_credentials` | `true`/`false`. Incompatible with `allowed_origins: ["*"]`. |
+| `OLLA_SERVER_CORS_MAX_AGE` | `server.cors.max_age` | Preflight cache seconds (int). |
+
+### Proxy
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_PROXY_ENGINE` | `proxy.engine` | `olla` (default) or `sherpa`. |
+| `OLLA_PROXY_PROFILE` | `proxy.profile` | `auto`, `streaming`, `standard`. |
+| `OLLA_PROXY_LOAD_BALANCER` | `proxy.load_balancer` | `least-connections` (default), `priority`, `round-robin`. |
+| `OLLA_PROXY_RESPONSE_TIMEOUT` | `proxy.response_timeout` | Go duration string. |
+| `OLLA_PROXY_READ_TIMEOUT` | `proxy.read_timeout` | Go duration string. |
+| `OLLA_PROXY_RESPONSE_HEADER_TIMEOUT` | `proxy.response_header_timeout` | Go duration string. Max wait for a backend's first response header. |
+| `OLLA_PROXY_TLS_HANDSHAKE_TIMEOUT` | `proxy.tls_handshake_timeout` | Go duration string. Max time for a TLS handshake with a backend. |
+| `OLLA_PROXY_CONNECTION_KEEP_ALIVE` | `proxy.connection_keep_alive` | Go duration string. TCP keep-alive interval for backend connections. |
+| `OLLA_PROXY_RETRY_ENABLED` | `proxy.retry.enabled` | `true` (default) or `false`. |
+| `OLLA_PROXY_RETRY_MAX_ATTEMPTS` | `proxy.retry.max_attempts` | Integer. `0` tries every eligible endpoint once. |
+| `OLLA_PROXY_RETRY_NON_IDEMPOTENT` | `proxy.retry.non_idempotent` | `true` (default) or `false`. |
+| `OLLA_PROXY_STICKY_SESSIONS_ENABLED` | `proxy.sticky_sessions.enabled` | Only the master switch is exposed. Other sticky-session fields are YAML-only. |
+
+### Logging and Diagnostics
+
+The variables below override the `logging:` config section and take effect **after** the YAML config is parsed. For the bootstrap logger (before config load), use `OLLA_LOG_LEVEL` and the `OLLA_LOG_*` file-rotation vars in the [Bootstrap and Runtime](#bootstrap-and-runtime-read-in-maingo) table above.
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_LOGGING_LEVEL` | `logging.level` | Runtime log level. Overrides `logging.level` in YAML. |
+| `OLLA_LOGGING_FORMAT` | `logging.format` | `json` or `text`. Overrides `logging.format` in YAML. |
+| `OLLA_SHOW_NERD_STATS` | `engineering.show_nerdstats` | `true`/`false`. Prints memory/GC/goroutine stats on shutdown. |
+
+### Model Registry
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_MODEL_REGISTRY_TYPE` | `model_registry.type` | Currently only `memory`. |
+| `OLLA_MODEL_UNIFIER_ENABLED` | `model_registry.enable_unifier` | `true`/`false`. |
+
+### Translators
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_TRANSLATORS_ANTHROPIC_ENABLED` | `translators.anthropic.enabled` | Master switch for the Anthropic Messages API translator. |
+| `OLLA_TRANSLATORS_ANTHROPIC_PASSTHROUGH_ENABLED` | `translators.anthropic.passthrough_enabled` | Set `false` to force every request through the translation pipeline regardless of backend capability. |
+| `OLLA_TRANSLATORS_ANTHROPIC_MAX_MESSAGE_SIZE` | `translators.anthropic.max_message_size` | Bytes. |
+
+### Example
 
 ```bash
-# Server settings
-OLLA_SERVER_HOST=0.0.0.0
-OLLA_SERVER_PORT=8080
-OLLA_SERVER_REQUEST_LOGGING=true
-
-# Proxy settings
-OLLA_PROXY_ENGINE=olla
-OLLA_PROXY_LOAD_BALANCER=round-robin
-OLLA_PROXY_PROFILE=auto
-
-# Logging
-OLLA_LOGGING_LEVEL=debug
-OLLA_LOGGING_FORMAT=text
-
-# Rate limits
-OLLA_SERVER_RATE_LIMITS_GLOBAL_REQUESTS_PER_MINUTE=1000
+# Run on port 8080 with the Olla engine, profiling enabled, plain text logs for CI.
+OLLA_SERVER_PORT=8080 \
+OLLA_PROXY_ENGINE=olla \
+OLLA_ENABLE_PROFILER=true \
+OLLA_PRETTY_LOGS=false \
+./olla
 ```
 
 ## Duration Format
@@ -888,7 +972,7 @@ server:
   request_logging: true
   request_limits:
     max_body_size: 104857600   # 100MB
-    max_header_size: 1048576    # 1MB
+    max_header_size: 1048576   # 1MB
   rate_limits:
     global_requests_per_minute: 1000
     per_ip_requests_per_minute: 100
@@ -903,19 +987,21 @@ server:
       - "192.168.0.0/16"
 
 proxy:
-  engine: "sherpa"
+  engine: "olla"
   profile: "auto"
-  load_balancer: "priority"
-  connection_timeout: 30s
-  response_timeout: 10m
-  read_timeout: 120s
+  load_balancer: "least-connections"
+  connection_timeout: 60s
+  response_timeout: 15m
+  read_timeout: 10m
   response_header_timeout: 30s
   connection_keep_alive: 30s
   tls_handshake_timeout: 10s
-  # DEPRECATED as of v0.0.16 - retry is now automatic
-  # max_retries: 3
-  # retry_backoff: 1s
-  stream_buffer_size: 8192
+  # retry:
+  #   enabled: true
+  #   max_attempts: 0         # 0 = every eligible endpoint once
+  #   non_idempotent: true    # false = POST/PATCH/DELETE not replayed after a connection failure
+  # DEPRECATED - max_retries and retry_backoff do nothing; use retry above
+  # stream_buffer_size: 8192  # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
 
 discovery:
   type: "static"
@@ -940,11 +1026,8 @@ model_registry:
       discovery_timeout: 2s
       discovery_refresh_on_miss: false
   unification:
-    enabled: true
     stale_threshold: 24h
-    cleanup_interval: 5m
-    cache_ttl: 10m
-    custom_rules: []
+    cleanup_interval: 10m
 
 translators:
   anthropic:
@@ -983,6 +1066,32 @@ Additionally, Olla's `Validate()` method catches dangerous zero or empty configu
 - `discovery.type` is empty
 - `server.port` is zero or negative
 - When `model_discovery.enabled` is `true`: `interval`, `concurrent_workers`, or `timeout` is zero
+
+### Validating configuration
+
+Run `olla --validate-config` (optionally with `-c <path>`) to check `config.yaml`, `config/models.yaml` and every provider profile without starting the server:
+
+```text
+Olla Configuration Validation
+==============================
+[OK]   config.yaml  loaded from config/config.local.yaml
+[OK]   models.yaml  loaded from config/models.yaml
+[OK]   profiles     11 profile(s) loaded
+
+Result: PASS - all configuration files are valid
+```
+
+Each line is `[OK]`, `[WARN]` (usable but with issues, e.g. a `models.yaml` candidate that failed to parse before a later candidate succeeded), or `[FAIL]` (unusable). Exit code is `0` only when everything is clean; `1` if any file that exists fails to parse or is unusable. This is stricter than the running server, which warns and falls back to defaults for the same failures rather than refusing to start. Use it in CI or as a pre-restart check before deploying a config change.
+
+Unknown keys in `config.yaml` (typos, or keys Olla does not read) do not affect the result or exit code. They are listed after the per-source lines so they are easy to spot:
+
+```text
+Ignored keys in config/config.yaml (2) - not read by Olla, no effect on the result:
+         - proxy.engnie (line 12)
+         - server.rate_limit (line 20)
+```
+
+Each key is listed once, and at most 100 are shown, followed by `and N more` when there are others. The same keys are logged as a single WARN line when the server starts, capped the same way. Only the main config is checked, not `models.yaml` or profiles. Top-level keys starting with `x-` are skipped, so they can hold YAML anchors.
 
 ## Next Steps
 

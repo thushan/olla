@@ -38,6 +38,11 @@ api:
 
     # Embeddings
     - /v1/embeddings       # 4: embeddings API
+    # Declared per the vllm-mlx docs; older releases without these routes 404.
+    - /v1/responses # 5: OpenAI Responses API
+    - /v1/messages # 6: Anthropic Messages API
+    - /v1/messages/count_tokens # 7: Anthropic token count
+    - /v1/rerank # 8: reranking API
 
   model_discovery_path: /v1/models
   health_check_path: /health   # dedicated endpoint — do not fall back to /v1/models
@@ -131,32 +136,32 @@ models:
 # MLX quantised models (e.g. 4bit) are roughly comparable to GGUF Q4 footprints.
 resources:
   model_sizes:
-    - patterns: ["*70b*", "*72b*"]
+    - patterns: ["70b", "72b"]
       min_memory_gb: 40
       recommended_memory_gb: 48
       min_gpu_memory_gb: 0      # unified memory — no discrete GPU
       estimated_load_time_ms: 120000
-    - patterns: ["*34b*", "*33b*", "*30b*"]
+    - patterns: ["34b", "33b", "30b"]
       min_memory_gb: 20
       recommended_memory_gb: 24
       min_gpu_memory_gb: 0
       estimated_load_time_ms: 60000
-    - patterns: ["*13b*", "*14b*"]
+    - patterns: ["13b", "14b"]
       min_memory_gb: 10
       recommended_memory_gb: 16
       min_gpu_memory_gb: 0
       estimated_load_time_ms: 30000
-    - patterns: ["*7b*", "*8b*"]
+    - patterns: ["7b", "8b"]
       min_memory_gb: 6
       recommended_memory_gb: 8
       min_gpu_memory_gb: 0
       estimated_load_time_ms: 20000
-    - patterns: ["*3b*"]
+    - patterns: ["3b"]
       min_memory_gb: 3
       recommended_memory_gb: 4
       min_gpu_memory_gb: 0
       estimated_load_time_ms: 15000
-    - patterns: ["*1b*", "*1.1b*", "*1.5b*"]
+    - patterns: ["1b", "1.1b", "1.5b"]
       min_memory_gb: 2
       recommended_memory_gb: 3
       min_gpu_memory_gb: 0

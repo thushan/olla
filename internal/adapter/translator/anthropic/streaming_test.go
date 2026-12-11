@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/thushan/olla/internal/core/constants"
 )
 
 func TestTransformStreamingResponse_SimpleText(t *testing.T) {
@@ -148,7 +150,7 @@ func TestTransformStreamingResponse_ContextCancellation(t *testing.T) {
 	translator := newTestTranslator()
 
 	// create a cancellable context
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 
 	// create a slow stream that will be cancelled
 	slowStream := &slowReader{
@@ -264,10 +266,10 @@ func TestTransformStreamingResponse_UsageTokens(t *testing.T) {
 	// verify message_start includes usage structure (values will be 0 initially)
 	messageStart := getEventByType(events, "message_start")
 	require.NotNil(t, messageStart, "message_start event should exist")
-	message, ok := messageStart["message"].(map[string]interface{})
+	message, ok := messageStart["message"].(map[string]any)
 	require.True(t, ok, "message_start should have message field")
 
-	startUsage, ok := message["usage"].(map[string]interface{})
+	startUsage, ok := message["usage"].(map[string]any)
 	require.True(t, ok, "message_start.message should have usage field")
 
 	// openai provides usage at the end of the stream, so message_start will have 0 tokens
@@ -452,11 +454,14 @@ func TestTransformStreamingResponse_MultipleToolsSequential(t *testing.T) {
 func TestTransformStreamingResponse_InterleavedToolArguments(t *testing.T) {
 	translator := newTestTranslator()
 
-	// simulate arguments arriving interleaved between tools (common in streaming)
+	// Interleaved tool starts followed by interleaved args. Under the single-active-block
+	// invariant, toolStart(1) closes block 0 before opening block 1. Args for tool 0
+	// arriving after its block was stopped trigger an SSE error event and abort the stream;
+	// corrupt tool input is worse than a clean failure the client can retry.
 	stream := mockOpenAIStream([]string{
 		toolStartChunk("chatcmpl-int", 0, "call_A", "toolA"),
 		toolStartChunk("chatcmpl-int", 1, "call_B", "toolB"),
-		// interleave chunks
+		// args for tool 0 arrive after its block was stopped by tool 1's start
 		toolArgsChunk("chatcmpl-int", 0, `{\\\"data\\\"`),
 		toolArgsChunk("chatcmpl-int", 1, `{\\\"value\\\"`),
 		toolArgsChunk("chatcmpl-int", 0, `:123}`),
@@ -465,13 +470,141 @@ func TestTransformStreamingResponse_InterleavedToolArguments(t *testing.T) {
 		doneChunk(),
 	})
 
-	recorder := executeTransform(t, translator, stream)
+	recorder := httptest.NewRecorder()
+	err := translator.TransformStreamingResponse(t.Context(), stream, recorder, nil)
+	// stream must be aborted with the sentinel error
+	require.ErrorIs(t, err, errInterleavedToolArguments)
+
 	body := recorder.Body.String()
 
-	// verify both tools present with complete arguments despite interleaving
+	// Both tool starts must have been emitted before the abort.
 	assertToolPresent(t, body, "call_A", "toolA")
 	assertToolPresent(t, body, "call_B", "toolB")
-	assertContainsAll(t, body, []string{`123`, `456`})
+
+	// SSE error event must be on the wire.
+	assert.Contains(t, body, "event: error")
+	assert.Contains(t, body, `"type":"error"`)
+	assert.Contains(t, body, `"type":"api_error"`)
+
+	// message_delta and message_stop must NOT appear after the error event.
+	assert.NotContains(t, body, "event: message_delta")
+	assert.NotContains(t, body, "event: message_stop")
+}
+
+// TestTransformStreamingResponse_PreInitBufferedArgsFlush verifies that args
+// arriving before the id+name chunk are emitted as the first input_json_delta
+// immediately after content_block_start, making the pre-init case lossless.
+func TestTransformStreamingResponse_PreInitBufferedArgsFlush(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// Construct a stream where the args chunk for tool 0 arrives before the
+	// toolStart (id+name) chunk.  This simulates a backend that delivers function
+	// arguments in the first delta before the function metadata chunk.
+	preInitArgs := `{\\\"prefix\\\"`
+	laterArgs := `:\\\"value\\\"}`
+
+	// Build the raw SSE bytes manually so we can put the args chunk first.
+	stream := mockOpenAIStream([]string{
+		toolArgsChunk("chatcmpl-preinit", 0, preInitArgs), // args arrive before id+name
+		toolStartChunk("chatcmpl-preinit", 0, "call_pre", "pre_tool"),
+		toolArgsChunk("chatcmpl-preinit", 0, laterArgs),
+		finishChunk("chatcmpl-preinit", "tool_calls"),
+		doneChunk(),
+	})
+
+	recorder := executeTransform(t, tr, stream)
+	body := recorder.Body.String()
+	events := parseAnthropicEvents(t, body)
+
+	// Tool block must be present.
+	assertToolPresent(t, body, "call_pre", "pre_tool")
+
+	// Both the pre-init and later args must appear in input_json_delta events.
+	assert.Contains(t, body, "prefix")
+	assert.Contains(t, body, "value")
+
+	// There must be at least two input_json_delta events: one for the pre-init
+	// flush and one (or more) for the later args.
+	deltas := findEventsByType(events, "content_block_delta")
+	require.GreaterOrEqual(t, len(deltas), 2, "expected at least 2 deltas: pre-init flush + later args")
+
+	// All deltas must reference the single tool block (index 0).
+	for _, d := range deltas {
+		idx, ok := getContentBlockIndex(d)
+		require.True(t, ok)
+		assert.Equal(t, 0, idx, "all deltas should reference block 0")
+	}
+
+	assertBlocksClosed(t, events)
+}
+
+// TestTransformStreamingResponse_MessageStartCacheFields verifies that message_start
+// carries the cache_creation_input_tokens and cache_read_input_tokens fields (both 0).
+func TestTransformStreamingResponse_MessageStartCacheFields(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-cache", "claude-3-5-sonnet-20241022", "Hi"),
+		finishChunk("chatcmpl-cache", "stop"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	start := getEventByType(events, "message_start")
+	require.NotNil(t, start)
+	message, ok := start["message"].(map[string]any)
+	require.True(t, ok)
+	usage, ok := message["usage"].(map[string]any)
+	require.True(t, ok)
+
+	_, hasCacheCreate := usage["cache_creation_input_tokens"]
+	_, hasCacheRead := usage["cache_read_input_tokens"]
+	assert.True(t, hasCacheCreate, "message_start usage must include cache_creation_input_tokens")
+	assert.True(t, hasCacheRead, "message_start usage must include cache_read_input_tokens")
+	assert.Equal(t, float64(0), usage["cache_creation_input_tokens"])
+	assert.Equal(t, float64(0), usage["cache_read_input_tokens"])
+
+	// stop_reason and stop_sequence must be present in the message object
+	_, hasStopReason := message["stop_reason"]
+	_, hasStopSeq := message["stop_sequence"]
+	assert.True(t, hasStopReason, "message_start message must include stop_reason")
+	assert.True(t, hasStopSeq, "message_start message must include stop_sequence")
+}
+
+// TestTransformStreamingResponse_MessageDeltaCacheFields verifies that message_delta
+// carries the cache_creation_input_tokens and cache_read_input_tokens fields (both 0).
+func TestTransformStreamingResponse_MessageDeltaCacheFields(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-deltacache", "claude-3-5-sonnet-20241022", "Hi"),
+		finishChunkWithUsage("chatcmpl-deltacache", "stop", 5, 3),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	delta := getEventByType(events, "message_delta")
+	require.NotNil(t, delta)
+	usage, ok := delta["usage"].(map[string]any)
+	require.True(t, ok)
+
+	_, hasCacheCreate := usage["cache_creation_input_tokens"]
+	_, hasCacheRead := usage["cache_read_input_tokens"]
+	assert.True(t, hasCacheCreate, "message_delta usage must include cache_creation_input_tokens")
+	assert.True(t, hasCacheRead, "message_delta usage must include cache_read_input_tokens")
+	assert.Equal(t, float64(0), usage["cache_creation_input_tokens"])
+	assert.Equal(t, float64(0), usage["cache_read_input_tokens"])
 }
 
 func TestTransformStreamingResponse_ToolTextToolTransitions(t *testing.T) {
@@ -669,16 +802,14 @@ func TestTransformStreamingResponse_EmptyToolCallsArray(t *testing.T) {
 func TestTransformStreamingResponse_ManyTools(t *testing.T) {
 	translator := newTestTranslator()
 
-	// create stream with 15 tools
+	// create stream with 15 tools, sending each start then its own args immediately
+	// (sequential, not interleaved) so no block is already stopped when args arrive.
 	chunks := []string{
 		textChunk("chatcmpl-many", "claude-3-5-sonnet-20241022", "Processing many tools"),
 	}
 
-	// add 15 tools with interleaved arguments
 	for i := range 15 {
 		chunks = append(chunks, toolStartChunk("chatcmpl-many", i, fmt.Sprintf("call_%d", i), fmt.Sprintf("tool_%d", i)))
-	}
-	for i := range 15 {
 		chunks = append(chunks, toolArgsChunk("chatcmpl-many", i, fmt.Sprintf(`{\\\"n\\\":%d}`, i)))
 	}
 
@@ -729,4 +860,543 @@ func TestTransformStreamingResponse_RapidBlockTypeSwitch(t *testing.T) {
 	assertTextContent(t, body, "Text2")
 	assertToolPresent(t, body, "call_2", "tool2")
 	assertTextContent(t, body, "Text3")
+}
+
+// TestTransformStreamingResponse_MessageStartInputTokensSeeded verifies that when
+// the handler injects a pre-computed token estimate into context (via
+// ContextInputTokensKey), the message_start event carries that non-zero value.
+//
+// vLLM and lmdeploy both populate real input_tokens in message_start from the first
+// upstream chunk; Olla's translation path seeds the value from the request body
+// estimator to match that behaviour without buffering the stream.
+//
+// output_tokens in message_start must remain 0 per the Anthropic spec.
+func TestTransformStreamingResponse_MessageStartInputTokensSeeded(t *testing.T) {
+	trans := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-seeded", "claude-3-5-sonnet-20241022", "Hello"),
+		finishChunk("chatcmpl-seeded", "stop"),
+		doneChunk(),
+	})
+
+	// Simulate the handler injecting a pre-computed estimate into context.
+	const seedTokens = 42
+	ctx := context.WithValue(t.Context(), constants.ContextInputTokensKey, seedTokens)
+
+	recorder := httptest.NewRecorder()
+	err := trans.TransformStreamingResponse(ctx, stream, recorder, nil)
+	require.NoError(t, err)
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	messageStart := getEventByType(events, "message_start")
+	require.NotNil(t, messageStart, "message_start event must be present")
+
+	message, ok := messageStart["message"].(map[string]any)
+	require.True(t, ok, "message_start must have a message field")
+
+	usage, ok := message["usage"].(map[string]any)
+	require.True(t, ok, "message_start.message must have a usage field")
+
+	inputTokens, ok := usage["input_tokens"].(float64)
+	require.True(t, ok, "usage must have input_tokens")
+	assert.Equal(t, float64(seedTokens), inputTokens,
+		"message_start input_tokens must reflect the seeded estimate")
+
+	outputTokens, ok := usage["output_tokens"].(float64)
+	require.True(t, ok, "usage must have output_tokens")
+	assert.Equal(t, float64(0), outputTokens,
+		"message_start output_tokens must be 0 per Anthropic spec")
+}
+
+// TestTransformStreamingResponse_MessageStartNoSeedIsZero confirms baseline behaviour:
+// without a seeded estimate in context, message_start input_tokens is 0.
+// This covers the passthrough path and any caller that does not inject the key.
+func TestTransformStreamingResponse_MessageStartNoSeedIsZero(t *testing.T) {
+	trans := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-noseed", "claude-3-5-sonnet-20241022", "Hi"),
+		finishChunk("chatcmpl-noseed", "stop"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	err := trans.TransformStreamingResponse(t.Context(), stream, recorder, nil)
+	require.NoError(t, err)
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+	messageStart := getEventByType(events, "message_start")
+	require.NotNil(t, messageStart)
+
+	message := messageStart["message"].(map[string]any)
+	usage := message["usage"].(map[string]any)
+	inputTokens := usage["input_tokens"].(float64)
+	assert.Equal(t, float64(0), inputTokens, "no seed in context should give 0 input_tokens in message_start")
+}
+
+// TestTransformStreamingResponse_TwoSequentialToolCallsExactSequence pins the full SSE
+// event order for a stream containing two back-to-back tool calls. Every
+// content_block_start must be paired with a content_block_stop and indices must
+// correspond to the correct block throughout.
+func TestTransformStreamingResponse_TwoSequentialToolCallsExactSequence(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		toolStartChunk("chatcmpl-seq2", 0, "call_seq_0", "tool_alpha"),
+		toolArgsChunk("chatcmpl-seq2", 0, `{`),
+		toolArgsChunk("chatcmpl-seq2", 0, `\\\"x\\\":1}`),
+		toolStartChunk("chatcmpl-seq2", 1, "call_seq_1", "tool_beta"),
+		toolArgsChunk("chatcmpl-seq2", 1, `{`),
+		toolArgsChunk("chatcmpl-seq2", 1, `\\\"y\\\":2}`),
+		finishChunk("chatcmpl-seq2", "tool_calls"),
+		doneChunk(),
+	})
+
+	recorder := executeTransform(t, tr, stream)
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	// Exact event sequence required by the Anthropic SSE spec.
+	assertEventSequence(t, events, []string{
+		"message_start",
+		"content_block_start", // index 0, tool_alpha
+		"content_block_delta", // index 0, partial_json {
+		"content_block_delta", // index 0, partial_json \"x\":1}
+		"content_block_stop",  // index 0
+		"content_block_start", // index 1, tool_beta
+		"content_block_delta", // index 1, partial_json {
+		"content_block_delta", // index 1, partial_json \"y\":2}
+		"content_block_stop",  // index 1
+		"message_delta",
+		"message_stop",
+	})
+
+	starts := findEventsByType(events, "content_block_start")
+	stops := findEventsByType(events, "content_block_stop")
+	require.Len(t, starts, 2, "two tool blocks must be started")
+	require.Len(t, stops, 2, "both tool blocks must be stopped")
+
+	// Block 0 is tool_alpha at index 0.
+	idx0, _ := getContentBlockIndex(starts[0])
+	assert.Equal(t, 0, idx0)
+	bt0, _ := getContentBlockType(starts[0])
+	assert.Equal(t, contentTypeToolUse, bt0)
+
+	// Block 1 is tool_beta at index 1.
+	idx1, _ := getContentBlockIndex(starts[1])
+	assert.Equal(t, 1, idx1)
+	bt1, _ := getContentBlockType(starts[1])
+	assert.Equal(t, contentTypeToolUse, bt1)
+
+	// Each stop event carries the correct index.
+	stopIdx0, _ := getContentBlockIndex(stops[0])
+	assert.Equal(t, 0, stopIdx0)
+	stopIdx1, _ := getContentBlockIndex(stops[1])
+	assert.Equal(t, 1, stopIdx1)
+
+	// Deltas must carry the owning block's index, not the current block at emit time.
+	deltas := findEventsByType(events, "content_block_delta")
+	require.Len(t, deltas, 4)
+	di0, _ := getContentBlockIndex(deltas[0])
+	assert.Equal(t, 0, di0, "first delta must be for block 0")
+	di1, _ := getContentBlockIndex(deltas[1])
+	assert.Equal(t, 0, di1, "second delta must be for block 0")
+	di2, _ := getContentBlockIndex(deltas[2])
+	assert.Equal(t, 1, di2, "third delta must be for block 1")
+	di3, _ := getContentBlockIndex(deltas[3])
+	assert.Equal(t, 1, di3, "fourth delta must be for block 1")
+
+	assertStopReason(t, events, "tool_use")
+}
+
+// TestTransformStreamingResponse_TextThenToolExactSequence pins the event order when
+// a text block transitions into a tool call. The text block must be stopped before
+// the tool block starts; this is already guarded by assertBlockTransitionOrder but
+// this test also verifies the exact full sequence.
+func TestTransformStreamingResponse_TextThenToolExactSequence(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-txttool", "claude-3-5-sonnet-20241022", "Thinking..."),
+		toolStartChunk("chatcmpl-txttool", 0, "call_after_text", "lookup"),
+		toolArgsChunk("chatcmpl-txttool", 0, `{\\\"k\\\":\\\"v\\\"}`),
+		finishChunk("chatcmpl-txttool", "tool_calls"),
+		doneChunk(),
+	})
+
+	recorder := executeTransform(t, tr, stream)
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	assertEventSequence(t, events, []string{
+		"message_start",
+		"content_block_start", // index 0, text
+		"content_block_delta", // text_delta "Thinking..."
+		"content_block_stop",  // index 0 stopped before tool starts
+		"content_block_start", // index 1, tool_use
+		"content_block_delta", // input_json_delta
+		"content_block_stop",  // index 1
+		"message_delta",
+		"message_stop",
+	})
+
+	assertBlocksClosed(t, events)
+	assertBlockTransitionOrder(t, events)
+
+	// text block is index 0, tool block is index 1
+	starts := findEventsByType(events, "content_block_start")
+	textIdx, _ := getContentBlockIndex(starts[0])
+	assert.Equal(t, 0, textIdx)
+	toolIdx, _ := getContentBlockIndex(starts[1])
+	assert.Equal(t, 1, toolIdx)
+}
+
+// TestTransformStreamingResponse_LateArgDeltaDropped verifies that a late delta
+// arriving for a tool whose block has already been stopped aborts the stream with
+// errInterleavedToolArguments and emits a spec-valid SSE error event. The stream
+// must not emit message_delta or message_stop after the error.
+func TestTransformStreamingResponse_LateArgDeltaDropped(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// tool 0 starts and gets an arg, then tool 1 starts (which closes tool 0),
+	// then a late arg arrives for tool 0 -- must abort the stream.
+	stream := mockOpenAIStream([]string{
+		toolStartChunk("chatcmpl-late", 0, "call_early", "first_tool"),
+		toolArgsChunk("chatcmpl-late", 0, `{\\\"a\\\":1}`),
+		toolStartChunk("chatcmpl-late", 1, "call_late_target", "second_tool"),
+		toolArgsChunk("chatcmpl-late", 0, `{\\\"late\\\":true}`), // late for tool 0 -- aborts
+		toolArgsChunk("chatcmpl-late", 1, `{\\\"b\\\":2}`),
+		finishChunk("chatcmpl-late", "tool_calls"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	err := tr.TransformStreamingResponse(t.Context(), stream, recorder, nil)
+	require.ErrorIs(t, err, errInterleavedToolArguments)
+
+	body := recorder.Body.String()
+
+	// SSE error event must be present and no finalise events must follow.
+	assert.Contains(t, body, "event: error")
+	assert.Contains(t, body, `"type":"api_error"`)
+	assert.NotContains(t, body, "event: message_delta")
+	assert.NotContains(t, body, "event: message_stop")
+
+	// Both tool block starts (emitted before the abort) must be present.
+	assertToolPresent(t, body, "call_early", "first_tool")
+	assertToolPresent(t, body, "call_late_target", "second_tool")
+}
+
+// TestTransformStreamingResponse_UsageOnlyFinalChunk verifies that a terminal chunk
+// with choices:[] and a populated usage object -- the format emitted by vLLM and
+// other backends that honour include_usage=true -- is correctly captured and reflected
+// in the message_delta usage. Previously the empty-choices guard returned early before
+// reading chunk.Usage, so message_delta kept the pre-stream estimate or showed
+// output_tokens:0.
+func TestTransformStreamingResponse_UsageOnlyFinalChunk(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// Stream layout:
+	//   1. text chunk (carries model name)
+	//   2. finish chunk (no usage, just the finish reason)
+	//   3. usage-only chunk with choices:[] (the backend's include_usage terminal chunk)
+	//   4. [DONE]
+	//
+	// The usage in step 3 must win over any estimate seeded earlier.
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-uonly", "claude-3-5-sonnet-20241022", "Hi"),
+		finishChunk("chatcmpl-uonly", "stop"),
+		usageOnlyChunk("chatcmpl-uonly", 37, 14),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	// Real token counts must appear in message_delta, not 0 or a stale estimate.
+	assertUsageTokens(t, events, 37, 14)
+}
+
+// TestTransformStreamingResponse_UsageOnlyChunkOverridesEstimate verifies that the
+// real backend usage in a terminal choices:[] chunk overwrites a non-zero estimate
+// that was seeded into context before the stream started. This guards against the
+// common case where the estimate is close but not exact.
+func TestTransformStreamingResponse_UsageOnlyChunkOverridesEstimate(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-override", "claude-3-5-sonnet-20241022", "Hello"),
+		finishChunk("chatcmpl-override", "stop"),
+		usageOnlyChunk("chatcmpl-override", 55, 20),
+		doneChunk(),
+	})
+
+	// Seed a non-zero estimate that differs from the real usage.
+	const seedTokens = 10
+	ctx := context.WithValue(t.Context(), constants.ContextInputTokensKey, seedTokens)
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(ctx, stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	// Real counts from the usage-only chunk must replace the seeded estimate.
+	assertUsageTokens(t, events, 55, 20)
+}
+
+// TestTransformStreamingResponse_RepeatedToolIDNameDoesNotReinit verifies that when
+// a backend repeats the tool id + name on continuation chunks (alongside args), only
+// a single content_block_start is emitted for that tool. Re-initialising would close
+// the active block and open a duplicate, replaying already-buffered args.
+func TestTransformStreamingResponse_RepeatedToolIDNameDoesNotReinit(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// First chunk: id + name + partial args (some backends send all three together).
+	// Second chunk: id + name AGAIN + more args (the bug trigger).
+	// Third chunk: args only (normal continuation).
+	firstChunk := `data: {"id":"chatcmpl-repeat","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rep","type":"function","function":{"name":"rep_tool","arguments":"{\\\"a\\\":"}}]},"index":0}]}` + "\n\n"
+	repeatChunk := `data: {"id":"chatcmpl-repeat","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rep","type":"function","function":{"name":"rep_tool","arguments":"1,"}}]},"index":0}]}` + "\n\n"
+	finalChunk := `data: {"id":"chatcmpl-repeat","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\\"b\\\":2}"}}]},"index":0}]}` + "\n\n"
+
+	stream := mockOpenAIStream([]string{
+		firstChunk,
+		repeatChunk,
+		finalChunk,
+		finishChunk("chatcmpl-repeat", "tool_calls"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	body := recorder.Body.String()
+	events := parseAnthropicEvents(t, body)
+
+	// Exactly one tool block must have been started, not two.
+	assertContentBlockCount(t, events, 1)
+	assertBlocksClosed(t, events)
+
+	// The single tool block must carry the correct id and name.
+	assertToolPresent(t, body, "call_rep", "rep_tool")
+
+	// All input_json_delta events must reference block index 0 - no spurious block 1.
+	deltas := findEventsByType(events, "content_block_delta")
+	require.NotEmpty(t, deltas, "expected at least one input_json_delta")
+	for _, d := range deltas {
+		idx, ok := getContentBlockIndex(d)
+		require.True(t, ok)
+		assert.Equal(t, 0, idx, "all deltas must reference block 0")
+	}
+
+	// Three arg chunks must have produced at least three input_json_delta events.
+	// This confirms args from all chunks were emitted, not dropped on the repeated id+name.
+	require.GreaterOrEqual(t, len(deltas), 3, "expected one delta per arg chunk")
+}
+
+// TestTransformStreamingResponse_SynthesisedOutputTokensWhenNoBackendUsage verifies
+// that when the backend emits no usage in its stream, finalizeStream synthesises a
+// non-zero output_tokens estimate from the accumulated content length (chars/4, min 1).
+// This prevents Anthropic clients (including Claude Code) from receiving output_tokens:0.
+func TestTransformStreamingResponse_SynthesisedOutputTokensWhenNoBackendUsage(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// Stream with several content chunks but no usage chunk at all - the common case
+	// for most OpenAI-compatible backends that do not support include_usage.
+	content := "Hello, world! This is synthesised." // 34 chars -> 34/4 = 8
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-synth", "claude-3-5-sonnet-20241022", content),
+		finishChunk("chatcmpl-synth", "stop"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	delta := getEventByType(events, "message_delta")
+	require.NotNil(t, delta, "message_delta must be present")
+
+	usage, ok := delta["usage"].(map[string]any)
+	require.True(t, ok, "message_delta must have usage")
+
+	outputTokens, ok := usage["output_tokens"].(float64)
+	require.True(t, ok, "usage must have output_tokens")
+
+	// Must be non-zero and approximately match chars/4 for the accumulated content.
+	assert.Greater(t, outputTokens, float64(0),
+		"output_tokens must be synthesised to a non-zero value when backend sends no usage")
+	assert.InDelta(t, float64(len(content)/4), outputTokens, 2,
+		"synthesised output_tokens should roughly match chars/4 of the accumulated content")
+}
+
+// TestTransformStreamingResponse_RealUsageWinsOverSynthesis verifies that when the
+// backend does provide usage via a terminal choices:[] chunk, the real completion_tokens
+// value is used in message_delta rather than the chars/4 estimate.
+func TestTransformStreamingResponse_RealUsageWinsOverSynthesis(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	const realCompletionTokens = 20
+
+	// The usageOnlyChunk emits a choices:[] terminal chunk -- the same format used by
+	// vLLM and the ollamock terminal usage chunk. The translator must write 20, not the
+	// estimate derived from the accumulated content.
+	stream := mockOpenAIStream([]string{
+		textChunk("chatcmpl-realusage", "claude-3-5-sonnet-20241022", "Hello world"),
+		finishChunk("chatcmpl-realusage", "stop"),
+		usageOnlyChunk("chatcmpl-realusage", 10, realCompletionTokens),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	delta := getEventByType(events, "message_delta")
+	require.NotNil(t, delta, "message_delta must be present")
+
+	usage, ok := delta["usage"].(map[string]any)
+	require.True(t, ok, "message_delta must have usage")
+
+	outputTokens, ok := usage["output_tokens"].(float64)
+	require.True(t, ok, "usage must have output_tokens")
+
+	// Real backend value must win; synthesis must not fire when state.outputTokens != 0.
+	assert.Equal(t, float64(realCompletionTokens), outputTokens,
+		"real backend output_tokens must take precedence over the chars/4 estimate")
+}
+
+// TestTransformStreamingResponse_SynthesisedOutputTokensEmptyContent verifies that a
+// stream with no text or thinking content (e.g. a tool-only response with no visible
+// text) synthesises output_tokens:0, which is correct -- the client-visible content
+// length is genuinely zero and a min-1 clamp would be misleading.
+// The min-1 clamp is only applied when charCount > 0.
+func TestTransformStreamingResponse_SynthesisedOutputTokensEmptyContent(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// Only a finish chunk, no content or usage -- simulates the truly-nothing case.
+	stream := mockOpenAIStream([]string{
+		finishChunk("chatcmpl-empty-synth", "stop"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	delta := getEventByType(events, "message_delta")
+	require.NotNil(t, delta, "message_delta must be present")
+
+	usage, ok := delta["usage"].(map[string]any)
+	require.True(t, ok, "message_delta must have usage")
+
+	outputTokens, ok := usage["output_tokens"].(float64)
+	require.True(t, ok, "usage must have output_tokens")
+
+	// No content, no real usage -> output_tokens stays 0 (no spurious min-1 clamp).
+	assert.Equal(t, float64(0), outputTokens,
+		"output_tokens must be 0 when there is no content and no backend usage")
+}
+
+// TestTransformStreamingResponse_SynthesisedOutputTokensThinkingContent verifies that
+// thinking (reasoning) block text is included in the synthesis estimate alongside
+// regular text content, ensuring chain-of-thought responses get a plausible token count.
+func TestTransformStreamingResponse_SynthesisedOutputTokensThinkingContent(t *testing.T) {
+	t.Parallel()
+	tr := newTestTranslator()
+
+	// Reasoning chunk followed by a short text chunk, no backend usage.
+	thinking := "Let me reason through this carefully."
+	visible := "The answer is 42."
+	stream := mockOpenAIStream([]string{
+		reasoningChunk("chatcmpl-think-synth", "claude-3-5-sonnet-20241022", thinking),
+		textChunk("chatcmpl-think-synth", "", visible),
+		finishChunk("chatcmpl-think-synth", "stop"),
+		doneChunk(),
+	})
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, tr.TransformStreamingResponse(t.Context(), stream, recorder, nil))
+
+	events := parseAnthropicEvents(t, recorder.Body.String())
+
+	delta := getEventByType(events, "message_delta")
+	require.NotNil(t, delta, "message_delta must be present")
+
+	usage, ok := delta["usage"].(map[string]any)
+	require.True(t, ok, "message_delta must have usage")
+
+	outputTokens, ok := usage["output_tokens"].(float64)
+	require.True(t, ok, "usage must have output_tokens")
+
+	// Both thinking and visible content contribute to the estimate, so the token
+	// count must be at least 1 and greater than visible text alone.
+	totalChars := len(thinking) + len(visible)
+	minExpected := float64(1)
+	maxExpected := float64(totalChars/4 + 2) // +2 tolerance for integer division
+	assert.GreaterOrEqual(t, outputTokens, minExpected,
+		"synthesised output_tokens must be >= 1 when thinking+text content exists")
+	assert.LessOrEqual(t, outputTokens, maxExpected,
+		"synthesised output_tokens must not far exceed (thinking+text chars)/4")
+}
+
+// errAfterReader serves its payload and then fails, like a backend socket dying
+// mid-stream (io.Pipe's CloseWithError surfaces the same way).
+type errAfterReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errAfterReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err == io.EOF {
+		return n, e.err
+	}
+	return n, err
+}
+
+// A read error means the response is truncated: the translator must surface it
+// and must not finalise with message_delta/message_stop, which would make the
+// partial reply look complete to the client.
+func TestTransformStreamingResponse_ReadErrorDoesNotFinalise(t *testing.T) {
+	translator := newTestTranslator()
+	cause := fmt.Errorf("backend reset: %w", io.ErrUnexpectedEOF)
+	stream := &errAfterReader{
+		r: mockOpenAIStream([]string{
+			textChunk("chatcmpl-1", "m", "Hello"),
+			textChunk("chatcmpl-1", "", " wor"),
+		}),
+		err: cause,
+	}
+
+	recorder, err := executeTransformWithContext(t, translator, t.Context(), stream)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	body := recorder.Body.String()
+	assert.Contains(t, body, "Hello", "content before the failure is still delivered")
+	assert.NotContains(t, body, "event: message_stop")
+	assert.NotContains(t, body, "event: message_delta")
+}
+
+func TestTransformStreamingResponse_ReadErrorBeforeAnyChunk(t *testing.T) {
+	translator := newTestTranslator()
+	recorder, err := executeTransformWithContext(t, translator, t.Context(),
+		&errAfterReader{r: strings.NewReader(""), err: io.ErrClosedPipe})
+
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	assert.NotContains(t, recorder.Body.String(), "message_stop")
 }

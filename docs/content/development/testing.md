@@ -23,10 +23,16 @@ This guide covers testing patterns and strategies used in Olla.
 │   └── */                  # Unit tests alongside code
 │       └── *_test.go
 ├── test/
-│   ├── integration/        # Integration tests
-│   ├── scripts/           # Test scripts
-│   └── fixtures/          # Test data
-└── benchmarks/            # Performance benchmarks
+│   ├── integration/        # Go integration tests
+│   ├── scripts/            # Shell/Python end-to-end test scripts
+│   │   ├── auth/           # Authentication tests
+│   │   ├── load/           # Load tests
+│   │   ├── logic/          # Routing logic tests
+│   │   ├── security/       # Security tests
+│   │   └── streaming/      # Streaming tests
+│   ├── cmd/                # Helper binaries (mockbackend, ollamock)
+│   └── validate/           # Validation harness configs (see Validation Harness)
+└── (benchmarks live alongside code as *_bench_test.go files in internal/)
 ```
 
 ## Unit Testing
@@ -106,14 +112,12 @@ func TestConcurrentStats(t *testing.T) {
     workers := 100
     iterations := 1000
     
-    wg.Add(workers)
-    for i := 0; i < workers; i++ {
-        go func() {
-            defer wg.Done()
-            for j := 0; j < iterations; j++ {
+    for range workers {
+        wg.Go(func() {
+            for range iterations {
                 stats.IncrementRequests()
             }
-        }()
+        })
     }
     
     wg.Wait()
@@ -129,7 +133,7 @@ func TestConcurrentStats(t *testing.T) {
 
 ```go
 func TestRequestWithTimeout(t *testing.T) {
-    ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+    ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
     defer cancel()
     
     service := NewService()
@@ -197,7 +201,7 @@ func TestProxyForwarding(t *testing.T) {
     rec := httptest.NewRecorder()
     
     // Test
-    err := proxy.ProxyRequest(context.Background(), rec, req)
+    err := proxy.ProxyRequest(t.Context(), rec, req)
     if err != nil {
         t.Fatalf("proxy failed: %v", err)
     }
@@ -234,7 +238,7 @@ func TestStreamingResponse(t *testing.T) {
     req := httptest.NewRequest("GET", "/stream", nil)
     rec := httptest.NewRecorder()
     
-    err := proxy.ProxyRequest(context.Background(), rec, req)
+    err := proxy.ProxyRequest(t.Context(), rec, req)
     if err != nil {
         t.Fatalf("streaming failed: %v", err)
     }
@@ -273,7 +277,7 @@ func TestProxyWithMockDiscovery(t *testing.T) {
     proxy := NewProxy(mock)
     
     // Test with mock
-    endpoints, err := proxy.GetAvailableEndpoints(context.Background())
+    endpoints, err := proxy.GetAvailableEndpoints(t.Context())
     if err != nil {
         t.Fatalf("unexpected error: %v", err)
     }
@@ -336,7 +340,7 @@ func GenerateEndpoints(count int) []*Endpoint {
 
 // test/helpers/context.go
 func ContextWithTimeout(t *testing.T, timeout time.Duration) context.Context {
-    ctx, cancel := context.WithTimeout(context.Background(), timeout)
+    ctx, cancel := context.WithTimeout(t.Context(), timeout)
     t.Cleanup(cancel)
     return ctx
 }
@@ -470,13 +474,13 @@ jobs:
       
       - uses: actions/setup-go@v4
         with:
-          go-version: '1.24'
+          go-version: '1.27'
       
       - name: Run tests
         run: make test
       
       - name: Race detection
-        run: go test -race ./...
+        run: go test -race -short ./...
       
       - name: Coverage
         run: |

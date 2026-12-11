@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func TestDiscoverModels(t *testing.T) {
 		serverStatus   int
 		expectedModels int
 		expectedError  bool
-		errorType      interface{}
+		errorType      any
 		validateModels func(*testing.T, []*domain.ModelInfo)
 	}{
 		{
@@ -226,7 +227,7 @@ func TestDiscoverModels(t *testing.T) {
 			endpoint := createTestEndpoint(server.URL, tt.endpointType)
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			ctx := context.Background()
+			ctx := t.Context()
 			models, err := client.DiscoverModels(ctx, endpoint)
 
 			if tt.expectedError {
@@ -238,8 +239,7 @@ func TestDiscoverModels(t *testing.T) {
 				if tt.errorType != nil {
 					switch tt.errorType.(type) {
 					case *DiscoveryError:
-						var discoveryError *DiscoveryError
-						if !errors.As(err, &discoveryError) {
+						if _, ok := errors.AsType[*DiscoveryError](err); !ok {
 							t.Errorf("Expected DiscoveryError, got %T", err)
 						}
 					}
@@ -267,6 +267,66 @@ func TestDiscoverModels(t *testing.T) {
 
 			if tt.validateModels != nil {
 				tt.validateModels(t, models)
+			}
+		})
+	}
+}
+
+func TestAutoDetectionOpenAIModelIdentity(t *testing.T) {
+	const modelsPath = "/v1/models"
+	tests := []struct {
+		name         string
+		endpointType string
+		owner        string
+		metadata     string
+		wantProbes   int
+		wantContext  int64
+		wantGGUF     bool
+	}{
+		{name: "llama.cpp", endpointType: domain.ProfileAuto, owner: "llamacpp", wantProbes: 1, wantGGUF: true},
+		{name: "vLLM", endpointType: domain.ProfileAuto, owner: "vllm", metadata: `,"max_model_len":32768`, wantProbes: 2, wantContext: 32768},
+		{name: "Rapid-MLX context window", endpointType: domain.ProfileAuto, owner: "rapid-mlx", metadata: `,"context_window":8192`, wantProbes: 3, wantContext: 8192},
+		{name: "Rapid-MLX current response", owner: "rapid-mlx", metadata: `,"context_window":262144,"max_model_len":262144`, wantProbes: 3, wantContext: 262144},
+		{name: "oMLX", endpointType: domain.ProfileAuto, owner: "omlx", metadata: `,"max_model_len":16384`, wantProbes: 4, wantContext: 16384},
+		{name: "generic OpenAI", endpointType: domain.ProfileAuto, owner: "other", wantProbes: 5},
+		{name: "OpenAI without owner", endpointType: domain.ProfileAuto, wantProbes: 5},
+		{name: "explicit llama.cpp keeps permissive parser", endpointType: domain.ProfileLlamaCpp, owner: "publisher", wantProbes: 1, wantGGUF: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var probes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != modelsPath {
+					http.NotFound(w, r)
+					return
+				}
+				probes.Add(1)
+				fmt.Fprintf(w, `{"object":"list","data":[{"id":"test-model","owned_by":%q%s}]}`, tt.owner, tt.metadata)
+			}))
+			defer server.Close()
+			factory, err := profile.NewFactory("../../../config/profiles")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := NewHTTPModelDiscoveryClientWithDefaults(factory, createTestLogger())
+			defer client.Close()
+			models, err := client.DiscoverModels(t.Context(), createTestEndpoint(server.URL, tt.endpointType))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := int(probes.Load()); got != tt.wantProbes {
+				t.Errorf("model probes = %d, want %d", got, tt.wantProbes)
+			}
+			if len(models) != 1 || models[0].Name != "test-model" {
+				t.Fatalf("unexpected models: %+v", models)
+			}
+			details := models[0].Details
+			if tt.wantContext > 0 && (details == nil || details.MaxContextLength == nil || *details.MaxContextLength != tt.wantContext) {
+				t.Errorf("context window not preserved: %+v", details)
+			}
+			gotGGUF := details != nil && details.Format != nil && *details.Format == "gguf"
+			if gotGGUF != tt.wantGGUF {
+				t.Errorf("GGUF = %v, want %v", gotGGUF, tt.wantGGUF)
 			}
 		})
 	}
@@ -416,7 +476,7 @@ func TestDiscoverModelsAutoDetection(t *testing.T) {
 			expectedError: true,
 		},
 		{
-			name: "Non-recoverable parse error stops detection",
+			name: "Parse error followed by no matching profile",
 			serverResponses: map[string]serverResponse{
 				"/api/tags": {
 					status: 200,
@@ -455,7 +515,7 @@ func TestDiscoverModelsAutoDetection(t *testing.T) {
 
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			ctx := context.Background()
+			ctx := t.Context()
 			models, err := client.DiscoverModels(ctx, endpoint)
 
 			if tt.expectedError {
@@ -499,7 +559,7 @@ func TestDiscoverModelsContextCancellation(t *testing.T) {
 	client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
 	// Create context with short timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 
 	_, err := client.DiscoverModels(ctx, endpoint)
@@ -508,10 +568,8 @@ func TestDiscoverModelsContextCancellation(t *testing.T) {
 	}
 
 	// Check that it's a discovery error wrapping a network error
-	var discErr *DiscoveryError
-	if errors.As(err, &discErr) {
-		var networkError *NetworkError
-		if !errors.As(discErr.Err, &networkError) {
+	if discErr, ok := errors.AsType[*DiscoveryError](err); ok {
+		if _, ok := errors.AsType[*NetworkError](discErr.Err); !ok {
 			t.Errorf("Expected NetworkError, got %T", discErr.Err)
 		}
 	}
@@ -550,7 +608,7 @@ func TestHealthCheck(t *testing.T) {
 			endpoint := createTestEndpoint(server.URL, domain.ProfileOllama)
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			err := client.HealthCheck(context.Background(), endpoint)
+			err := client.HealthCheck(t.Context(), endpoint)
 
 			if tt.expectedError && err == nil {
 				t.Errorf("Expected error but got none")
@@ -585,7 +643,7 @@ func TestGetMetrics(t *testing.T) {
 	defer server.Close()
 
 	endpoint := createTestEndpoint(server.URL, domain.ProfileOllama)
-	_, err := client.DiscoverModels(context.Background(), endpoint)
+	_, err := client.DiscoverModels(t.Context(), endpoint)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -616,7 +674,7 @@ func TestMaxResponseSizeLimit(t *testing.T) {
 	endpoint := createTestEndpoint(server.URL, domain.ProfileOllama)
 	client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-	_, err := client.DiscoverModels(context.Background(), endpoint)
+	_, err := client.DiscoverModels(t.Context(), endpoint)
 	if err == nil {
 		t.Errorf("Expected error due to response size limit")
 	}
@@ -709,7 +767,7 @@ func TestModelURLOverride(t *testing.T) {
 
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			models, err := client.DiscoverModels(context.Background(), endpoint)
+			models, err := client.DiscoverModels(t.Context(), endpoint)
 
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
@@ -792,7 +850,7 @@ func TestModelURLFallbackToProfileDefault(t *testing.T) {
 
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			models, err := client.DiscoverModels(context.Background(), endpoint)
+			models, err := client.DiscoverModels(t.Context(), endpoint)
 
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
@@ -874,7 +932,7 @@ func TestOpenAICompatibleModelURLBehavior(t *testing.T) {
 
 			client := NewHTTPModelDiscoveryClientWithDefaults(createTestProfileFactory(t), createTestLogger())
 
-			models, err := client.DiscoverModels(context.Background(), endpoint)
+			models, err := client.DiscoverModels(t.Context(), endpoint)
 
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
@@ -985,7 +1043,7 @@ func TestDiscoverModels_AuthenticatedEndpoint(t *testing.T) {
 	}
 
 	client := NewHTTPModelDiscoveryClientWithDefaults(factory, createTestLogger())
-	models, err := client.DiscoverModels(context.Background(), endpoint)
+	models, err := client.DiscoverModels(t.Context(), endpoint)
 	if err != nil {
 		t.Fatalf("DiscoverModels failed: %v", err)
 	}

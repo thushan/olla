@@ -23,8 +23,18 @@ build/
 dist/
 .venv/
 
+# Dashboard embed source: regenerated at build time by `make build-web` and
+# gitignored. Only the .gitkeep sentinel stays committed so //go:embed is
+# non-empty and a fresh checkout compiles without Node installed; the real
+# SPA assets are written here when a binary is built.
+!internal/app/handlers/dashboard/dist/
+internal/app/handlers/dashboard/dist/*
+!internal/app/handlers/dashboard/dist/.gitkeep
+
 # Test results
 test/results/
+coverage.out
+coverage.html
 
 # Research and experimental code
 research/
@@ -32,7 +42,7 @@ research/
 # Legacy directories (to be removed)
 config-dev/
 default.yml
-config.yaml
+# config.yaml is tracked - it's the canonical shipped default, not local override
 # Claude specific local files
 .claude/*.local.json
 # just in case
@@ -41,3 +51,9 @@ config.yaml
 *.local.json
 *.log
 /test/reports/
+
+# /claude-code-e2e throwaway clones + rendered configs
+test/regression/tmp/
+
+# Repo-local lint tools (make install-deps)
+.bin/

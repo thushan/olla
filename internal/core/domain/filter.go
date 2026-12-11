@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -21,10 +22,10 @@ type FilterConfig struct {
 // FilterResult represents the result of applying a filter
 type FilterResult struct {
 	// Items that passed the filter
-	Accepted []interface{} `json:"accepted"`
+	Accepted []any `json:"accepted"`
 
 	// Items that were filtered out
-	Rejected []interface{} `json:"rejected"`
+	Rejected []any `json:"rejected"`
 
 	// Statistics about the filtering operation
 	Stats FilterStats `json:"stats"`
@@ -39,23 +40,16 @@ type FilterStats struct {
 
 // IsEmpty returns true if no filter patterns are configured
 func (fc *FilterConfig) IsEmpty() bool {
-	return (fc.Include == nil || len(fc.Include) == 0) &&
-		(fc.Exclude == nil || len(fc.Exclude) == 0)
+	return len(fc.Include) == 0 && len(fc.Exclude) == 0
 }
 
 // HasIncludeAll returns true if the include patterns would include everything
 func (fc *FilterConfig) HasIncludeAll() bool {
-	if fc.Include == nil || len(fc.Include) == 0 {
+	if len(fc.Include) == 0 {
 		return true
 	}
 
-	for _, pattern := range fc.Include {
-		if pattern == "*" {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(fc.Include, "*")
 }
 
 // Validate checks if the filter configuration is valid
@@ -94,12 +88,13 @@ func validatePattern(pattern string) error {
 		return errors.New("too many wildcards")
 	}
 
-	if asteriskCount == 1 {
+	switch asteriskCount {
+	case 1:
 		// Single wildcard should be at start or end
 		if !strings.HasPrefix(pattern, "*") && !strings.HasSuffix(pattern, "*") {
 			return errors.New("wildcards only supported at start and/or end")
 		}
-	} else if asteriskCount == 2 {
+	case 2:
 		// Two wildcards should only be at start and end for *text* pattern
 		if !strings.HasPrefix(pattern, "*") || !strings.HasSuffix(pattern, "*") {
 			return errors.New("wildcards only supported at start and/or end")

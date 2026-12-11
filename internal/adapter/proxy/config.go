@@ -3,6 +3,7 @@ package proxy
 import (
 	"time"
 
+	proxyconfig "github.com/thushan/olla/internal/adapter/proxy/config"
 	"github.com/thushan/olla/internal/core/constants"
 
 	"github.com/thushan/olla/internal/core/ports"
@@ -23,6 +24,12 @@ const (
 	OllaDefaultMaxIdleConns    = 100
 	OllaDefaultMaxConnsPerHost = 50
 	OllaDefaultIdleConnTimeout = 90 * time.Second
+
+	// defaultProxyPrefix is the sentinel an unset ProxyPrefix resolves to. It
+	// borrows the route_prefix context key's spelling but is a plain string on
+	// purpose: it is compared against request paths as a never-matching default,
+	// never used as a context key (constants.ContextRoutePrefixKey is that role).
+	defaultProxyPrefix = "route_prefix"
 )
 
 type Configuration struct {
@@ -35,6 +42,7 @@ type Configuration struct {
 	ReadTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
 	TLSHandshakeTimeout   time.Duration
+	Retry                 proxyconfig.RetryPolicy
 	StreamBufferSize      int
 
 	// Olla-specific fields for advanced connection pooling
@@ -51,7 +59,7 @@ func (c *Configuration) GetProxyProfile() string {
 }
 func (c *Configuration) GetProxyPrefix() string {
 	if c.ProxyPrefix == "" {
-		return constants.ContextRoutePrefixKey
+		return defaultProxyPrefix
 	}
 	return c.ProxyPrefix
 }
@@ -95,6 +103,11 @@ func (c *Configuration) GetResponseHeaderTimeout() time.Duration {
 // The Olla engine applies DefaultTLSHandshakeTimeout for a zero value.
 func (c *Configuration) GetTLSHandshakeTimeout() time.Duration {
 	return c.TLSHandshakeTimeout
+}
+
+// GetRetryPolicy returns the failover policy; the zero value is today's behaviour.
+func (c *Configuration) GetRetryPolicy() proxyconfig.RetryPolicy {
+	return c.Retry
 }
 
 func (c *Configuration) GetStreamBufferSize() int {

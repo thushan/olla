@@ -12,16 +12,32 @@ This guide covers setting up a complete development environment for Olla.
 
 ### Required
 
-- **Go 1.24**: [Download Go](https://golang.org/dl/). Olla pins to 1.24; several `golang.org/x/*` packages have moved to 1.25 and are held back. See the dependencies note in `CLAUDE.md` if you plan to update them.
+- **Go 1.27**: [Download Go](https://golang.org/dl/). `go.mod` sets 1.27.0 as the minimum to build from source and a `toolchain` line (go1.27.4) naming the patch release CI and releases build with; a local Go older than that downloads it automatically.
 - **Git**: For version control
 - **Make**: Build automation
 
 ### Recommended Tools
 
-- **[golangci-lint](https://golangci-lint.run/usage/install/)**: Linting
-- **[betteralign](https://github.com/dkorunic/betteralign)**: Struct alignment optimisation
+- **[golangci-lint](https://golangci-lint.run/usage/install/)**: Linting (installed by `make install-deps`)
+- **[betteralign](https://github.com/dkorunic/betteralign)**: Struct alignment optimisation (installed by `make install-deps`)
 - **[air](https://github.com/cosmtrek/air)**: Hot reload for development
 - **Docker**: For testing with real backends
+
+### Optional: Bun 1.3.5+ for the admin dashboard
+
+The embedded admin dashboard SPA (`/internal/ui/`) is built from `web/dashboard/` and
+needs Bun 1.3.5+ (pinned in the `Makefile`). Install and build it with:
+
+```bash
+make install-web   # bun install --frozen-lockfile
+make build-web     # build the SPA into the embed directory
+```
+
+`make build`, `make run`, and the release targets run `build-web` automatically, so a
+normal build ships a current SPA. A plain `go build ./...`, `make ready`, or `make test`
+does **not** require Bun: the embed stays non-empty via a committed sentinel, and a
+binary built that way serves an explanatory `503` at `/internal/ui/` instead of the
+dashboard. See the [Admin Dashboard guide](../configuration/dashboard.md) for details.
 
 ## Initial Setup
 
@@ -38,9 +54,10 @@ cd olla
 # Install Go dependencies
 make deps
 
-# Install development tools
-go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-go install github.com/dkorunic/betteralign@latest
+# Install golangci-lint and betteralign at pinned versions into the repo-local .bin/ (never GOPATH/bin)
+make install-deps
+
+# Or install air for hot reload (not managed by make install-deps)
 go install github.com/cosmtrek/air@latest
 ```
 
@@ -74,7 +91,7 @@ make dev
 |---------|-------------|
 | `make test` | Run all tests |
 | `make test-race` | Run tests with race detection |
-| `make test-cover` | Generate coverage report |
+| `make test-cover` | Run tests with coverage (`make test-cover-html` writes coverage.html) |
 | `make bench` | Run benchmarks |
 
 ### Code Quality
@@ -83,14 +100,17 @@ make dev
 |---------|-------------|
 | `make fmt` | Format code with gofmt |
 | `make lint` | Run golangci-lint |
-| `make ready` | Run all checks (test-short, test-race, fmt, lint, align) |
+| `make ready` | Run all pre-commit checks (test-short + test-race + fmt + vet + lint + align) |
+| `OLLA_SMOKE_OK=1 make smoke-build-local` | Check `make build-local` from a clean and a pre-populated `build/` (needs goreleaser and bun; deletes `./build`, so use a scratch worktree) |
+
+`make lint` enforces the `modernize` and `usetesting` linters and staticcheck SA1029. In practice that means `any` rather than `interface{}`, `t.Context()` and `t.Setenv` rather than `context.Background()` and `os.Setenv` in tests, and typed context keys with accessors (see `internal/core/constants/context.go`) rather than string literals.
 
 ### Docker Commands
 
 | Command | Description |
 |---------|-------------|
 | `make docker-build-local` | Build Docker image locally for amd64 (no goreleaser required) |
-| `make docker-build-local-arm64` | Build Docker image locally for ARM64 (no goreleaser required) |
+| `make docker-build-local-arm64` | Build Docker image locally for ARM64 (convenience wrapper for `docker-build-local`) |
 | `make docker-build` | Build Docker image with goreleaser (requires goreleaser installed) |
 | `make docker-run` | Run Docker image with local config (amd64) |
 
@@ -252,6 +272,9 @@ make docker-run
 ```json
 {
   "go.lintTool": "golangci-lint",
+  "go.alternateTools": {
+    "golangci-lint": "${workspaceFolder}/.bin/golangci-lint"
+  },
   "go.lintFlags": [
     "--fast"
   ],
@@ -290,10 +313,16 @@ make docker-run
 
 ### GoLand/IntelliJ
 
-1. Set Go SDK to 1.24+
+1. Set Go SDK to 1.27+
 2. Enable Go modules
 3. Configure run configuration with `--config config/config.local.yaml`
-4. Enable golangci-lint file watcher
+4. Enable golangci-lint file watcher, with the program set to `$ProjectFileDir$/.bin/golangci-lint`
+
+Run `make install-deps` first so `.bin/golangci-lint` exists. Pointing the editor at the checkout's `.bin` stops it picking up another repo's version from `PATH`.
+
+!!! note
+
+    The vscode-go settings reference only documents an absolute path or a binary name for `go.alternateTools`. The extension source expands `${workspaceFolder}` there, but if your version does not, use the absolute path to `.bin/golangci-lint`. The extension also ignores `go.alternateTools` in workspace settings until the workspace is trusted.
 
 ## Testing Setup
 

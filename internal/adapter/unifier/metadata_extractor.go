@@ -3,27 +3,40 @@ package unifier
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 )
 
+// fallbackConfig caches the error-path default so a run of LoadModelConfig
+// errors (extraction is called per-request) doesn't rebuild the whole
+// ModelUnificationConfig struct literal on every call. Deliberately a
+// separate cache from LoadModelConfig's own sync.Once/configOnce: this one
+// only ever holds the fixed embedded default, so it has nothing for
+// resetConfigSingleton to need to invalidate.
 var (
-	configCache     *ModelUnificationConfig
-	configCacheOnce sync.Once
+	fallbackConfigOnce sync.Once
+	fallbackConfig     *ModelUnificationConfig
 )
 
-// getConfig loads configuration once and caches for performance.
-// Thread-safe via sync.Once.
+// getConfig returns the model unification config. LoadModelConfig already
+// caches via its own sync.Once, so this used to duplicate that with a second,
+// independent cache - which meant resetConfigSingleton (used by tests to force
+// a fresh reload) didn't actually reach extraction, since this package's own
+// Once stayed latched to whatever it saw first.
 func getConfig() *ModelUnificationConfig {
-	configCacheOnce.Do(func() {
-		config, err := LoadModelConfig()
-		if err != nil {
-			config = getDefaultConfig()
-		}
-		configCache = config
-	})
-	return configCache
+	config, err := LoadModelConfig()
+	if err != nil {
+		fallbackConfigOnce.Do(func() {
+			fallbackConfig = getDefaultConfig()
+			// Uncompiled patterns make regex-driven extraction a silent no-op,
+			// so compile here as LoadModelConfig does on its own recovery path.
+			_ = fallbackConfig.compilePatterns()
+		})
+		return fallbackConfig
+	}
+	return config
 }
 
 // normalizeQuantization converts various quantization formats to a canonical form
@@ -42,7 +55,20 @@ func normalizeQuantization(quant string) string {
 
 	// Try to extract quantization from model name patterns
 	// e.g., "llama-3.2-1b-instruct-q4_k_m.gguf" -> "q4km"
-	patterns := []struct {
+	lowercaseQuant := strings.ToLower(quant)
+	for _, p := range quantNamePatterns {
+		if matches := p.regex.FindStringSubmatch(lowercaseQuant); matches != nil {
+			return p.regex.ReplaceAllString(matches[0], p.replacement)
+		}
+	}
+
+	return strings.ToLower(quant)
+}
+
+// Compiled once: these used to be rebuilt on every call, which was a quarter of the time
+// spent unifying a model list.
+var (
+	quantNamePatterns = []struct {
 		regex       *regexp.Regexp
 		replacement string
 	}{
@@ -53,16 +79,9 @@ func normalizeQuantization(quant string) string {
 		{regexp.MustCompile(`(?i)fp(\d+)`), "f$1"},
 		{regexp.MustCompile(`(?i)int(\d+)`), "int$1"},
 	}
-
-	lowercaseQuant := strings.ToLower(quant)
-	for _, p := range patterns {
-		if matches := p.regex.FindStringSubmatch(lowercaseQuant); matches != nil {
-			return p.regex.ReplaceAllString(matches[0], p.replacement)
-		}
-	}
-
-	return strings.ToLower(quant)
-}
+	paramSizePattern     = regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*([BM]?)$`)
+	nameDelimiterPattern = regexp.MustCompile(`[-_:/]`)
+)
 
 // extractParameterSize extracts and normalizes parameter size from various formats
 func extractParameterSize(sizeStr string) (string, int64) {
@@ -73,8 +92,7 @@ func extractParameterSize(sizeStr string) (string, int64) {
 	originalStr := sizeStr
 	sizeStr = strings.TrimSpace(strings.ToUpper(sizeStr))
 
-	re := regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*([BM]?)$`)
-	matches := re.FindStringSubmatch(sizeStr)
+	matches := paramSizePattern.FindStringSubmatch(sizeStr)
 
 	if len(matches) != 3 {
 		return originalStr, 0
@@ -106,18 +124,60 @@ func extractParameterSize(sizeStr string) (string, int64) {
 	}
 
 	// Remove redundant decimal zeros for cleaner representation
-	if strings.HasSuffix(normalizedSize, ".0b") {
-		normalizedSize = strings.TrimSuffix(normalizedSize, ".0b") + "b"
+	if before, ok := strings.CutSuffix(normalizedSize, ".0b"); ok {
+		normalizedSize = before + "b"
 	}
-	if strings.HasSuffix(normalizedSize, ".0m") {
-		normalizedSize = strings.TrimSuffix(normalizedSize, ".0m") + "m"
+	if before, ok := strings.CutSuffix(normalizedSize, ".0m"); ok {
+		normalizedSize = before + "m"
 	}
 
 	return normalizedSize, paramCount
 }
 
+// nonGenerativeModelTypes are model types that never produce text, so they must
+// not inherit the text-generation default.
+var nonGenerativeModelTypes = map[string]struct{}{
+	"embeddings": {},
+	"embedding":  {},
+	"reranker":   {},
+	"classifier": {},
+}
+
+var embedderCapabilities = []string{capEmbeddings, "similarity", "vector-search"}
+
+// nonGenerativeCapabilities mark a model that scores or encodes text. Name
+// patterns can add them to a model whose backend doesn't report a kind (a vLLM
+// reranker, an OpenAI-style BGE embedder), and such a model must not keep the
+// text-generation default any more than a typed one does.
+var nonGenerativeCapabilities = []string{capEmbeddings, "rerank", "classification"}
+
+// dropGenerativeForNonGenerative removes the generative defaults from a model
+// that name patterns tagged as an embedder, reranker or classifier.
+func dropGenerativeForNonGenerative(capabilities map[string]bool, modelType string) {
+	// no model is both a reranker and an embedder, and "rerank" is the stronger
+	// signal (granite-embedding-reranker-*), so the embedder tags go. A model the
+	// backend typed as an embedder keeps them.
+	if capabilities["rerank"] {
+		if _, typedNonGenerative := nonGenerativeModelTypes[modelType]; !typedNonGenerative || modelType == "reranker" {
+			for _, c := range embedderCapabilities {
+				delete(capabilities, c)
+			}
+		}
+	}
+	for _, capName := range nonGenerativeCapabilities {
+		if capabilities[capName] {
+			delete(capabilities, "text-generation")
+			// chat reaches an unreported-kind model only through an instruct/chat
+			// name pattern (gte-Qwen2-7B-instruct is still an embedder); a
+			// declaration from the backend is re-applied later
+			delete(capabilities, "chat")
+			return
+		}
+	}
+}
+
 // inferCapabilitiesFromMetadata infers model capabilities from various metadata fields
-func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength int64, metadata map[string]interface{}) []string {
+func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength int64, metadata map[string]any) []string {
 	capabilities := make(map[string]bool)
 	config := getConfig()
 
@@ -125,23 +185,32 @@ func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength in
 
 	modelTypeLower := strings.ToLower(modelType)
 	if typeCaps, exists := config.Capabilities.TypeCapabilities[modelTypeLower]; exists {
-		for _, cap := range typeCaps {
-			capabilities[cap] = true
+		for _, capName := range typeCaps {
+			capabilities[capName] = true
 		}
-		// Embedding models don't generate text, they encode it
-		if modelTypeLower == "embeddings" || modelTypeLower == "embedding" {
-			delete(capabilities, "text-generation")
-		}
+	}
+	// embedding, rerank and classification models encode or score text, they
+	// don't generate it. The kind alone decides this, so it must not depend on
+	// the config having a type_capabilities entry for it.
+	if _, nonGenerative := nonGenerativeModelTypes[modelTypeLower]; nonGenerative {
+		delete(capabilities, "text-generation")
 	}
 
 	// Name-based inference using patterns from configuration
 	nameLower := strings.ToLower(modelName)
 	for _, pattern := range config.Capabilities.NamePatterns {
 		if pattern.regex != nil && pattern.regex.MatchString(nameLower) {
-			for _, cap := range pattern.Capabilities {
-				capabilities[cap] = true
+			for _, capName := range pattern.Capabilities {
+				capabilities[capName] = true
 			}
 		}
+	}
+
+	// A backend that reports a generative kind (LM Studio's "llm", a "vlm") has
+	// said what the model is, so the name must not strip it. Only an unreported
+	// kind (vLLM) is left to the name patterns.
+	if modelTypeLower != "llm" && modelTypeLower != "vlm" {
+		dropGenerativeForNonGenerative(capabilities, modelTypeLower)
 	}
 
 	// Context window size determines long-form processing capabilities
@@ -160,9 +229,9 @@ func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength in
 
 	// Preserve explicitly declared capabilities from source metadata
 	if metadata != nil {
-		if caps, ok := metadata["capabilities"].([]interface{}); ok {
-			for _, cap := range caps {
-				if capStr, ok := cap.(string); ok {
+		if caps, ok := metadata["capabilities"].([]any); ok {
+			for _, capName := range caps {
+				if capStr, ok := capName.(string); ok {
 					capabilities[capStr] = true
 				}
 			}
@@ -170,8 +239,8 @@ func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength in
 	}
 
 	result := make([]string, 0, len(capabilities))
-	for cap := range capabilities {
-		result = append(result, cap)
+	for capName := range capabilities {
+		result = append(result, capName)
 	}
 
 	return result
@@ -181,6 +250,12 @@ func inferCapabilitiesFromMetadata(modelType, modelName string, contextLength in
 func extractFamilyAndVariant(modelName string, arch string) (family, variant string) {
 	modelName = strings.TrimSpace(strings.ToLower(modelName))
 	config := getConfig()
+
+	// Preserved families (e.g. deepseek-coder-v2) must win outright, ahead of
+	// the deepseek pattern that would otherwise split them into a variant.
+	if preserved := matchPreserveFamily(modelName, arch, config); preserved != "" {
+		return preserved, ""
+	}
 
 	// Try architecture-based extraction first
 	if arch != "" {
@@ -197,8 +272,59 @@ func extractFamilyAndVariant(modelName string, arch string) (family, variant str
 	}
 
 	// Fallback to delimiter-based extraction
-	family = extractFromDelimiters(modelName)
+	family = extractFromDelimiters(modelName, config)
 	return family, variant
+}
+
+// matchPreserveFamily checks whether modelName or arch matches a configured
+// preserve_family entry, using exact or token-prefix matching (never a bare
+// substring contains) so that e.g. "deepseek-coder-v2" preserves whole while
+// "deepseek-coder" still falls through to the deepseek pattern below.
+func matchPreserveFamily(modelName, arch string, config *ModelUnificationConfig) string {
+	archLower := strings.ToLower(strings.TrimSpace(arch))
+
+	// Publisher-prefixed names (e.g. "moonshotai/kimi-k2-instruct" from
+	// LM Studio/vLLM backends) must match on the model's own name, not the
+	// publisher segment - strip everything up to and including the last '/'
+	// before applying the token-prefix check. The arch check above stays on
+	// the raw arch string, which is never publisher-prefixed.
+	nameForMatch := modelName
+	if idx := strings.LastIndex(nameForMatch, "/"); idx != -1 {
+		nameForMatch = nameForMatch[idx+1:]
+	}
+
+	for _, entry := range config.SpecialRules.PreserveFamily {
+		entryLower := strings.ToLower(entry)
+
+		if archLower == entryLower {
+			return entry
+		}
+		if matchesTokenPrefix(nameForMatch, entryLower) {
+			return entry
+		}
+	}
+
+	return ""
+}
+
+// matchesTokenPrefix reports whether name is exactly entry, or starts with
+// entry followed by a delimiter boundary. This stops "nomic-bert" matching
+// "nomic-bertson" while still matching "nomic-bert-v1.5".
+func matchesTokenPrefix(name, entry string) bool {
+	if name == entry {
+		return true
+	}
+	if !strings.HasPrefix(name, entry) {
+		return false
+	}
+
+	next := name[len(entry)]
+	switch next {
+	case '-', '_', ':', '/', '.':
+		return true
+	default:
+		return false
+	}
 }
 
 // extractFromArchitecture extracts family and variant from architecture info
@@ -206,7 +332,12 @@ func extractFromArchitecture(arch, modelName string, config *ModelUnificationCon
 	archLower := strings.ToLower(arch)
 	mappedFamily, exists := config.ModelExtraction.ArchitectureMappings[archLower]
 	if !exists {
-		return "", ""
+		// Some backends (e.g. Ollama reporting "deepseek2") surface an
+		// architecture string that's an alias rather than a canonical family.
+		mappedFamily, exists = config.ModelExtraction.FamilyAliases[archLower]
+		if !exists {
+			return "", ""
+		}
 	}
 
 	family = mappedFamily
@@ -256,21 +387,35 @@ func extractFromPatterns(modelName string, config *ModelUnificationConfig) (fami
 	return "", ""
 }
 
-// extractFromDelimiters extracts family from first part of delimited name
-func extractFromDelimiters(modelName string) string {
-	parts := regexp.MustCompile(`[-_:/]`).Split(modelName, -1)
+// knownDelimiterFamilies is the fallback set of bare family names recognised
+// when config doesn't supply an alias for the leading token - kept in sync
+// with the historical hardcoded list so existing behaviour is unaffected.
+var knownDelimiterFamilies = []string{
+	familyLlama, familyGemma, "phi", familyQwen, familyMistral, "mixtral",
+	"yi", familyDeepseek, "codellama", "starcoder", "vicuna",
+	"falcon", "gpt2", "gptj", "gptneox", "bloom", "opt", "mpt",
+}
+
+// extractFromDelimiters extracts family from first part of delimited name.
+// Config-driven FamilyAliases are checked first (e.g. "devstral" -> "mistral"),
+// falling back to the known bare family names mapping to themselves.
+func extractFromDelimiters(modelName string, config *ModelUnificationConfig) string {
+	parts := nameDelimiterPattern.Split(modelName, -1)
 	if len(parts) == 0 {
 		return ""
 	}
 
 	firstPart := strings.ToLower(parts[0])
-	knownFamilies := []string{
-		"llama", "gemma", "phi", "qwen", "mistral", "mixtral",
-		"yi", "deepseek", "codellama", "starcoder", "vicuna",
-		"falcon", "gpt2", "gptj", "gptneox", "bloom", "opt", "mpt",
+
+	if config != nil {
+		for alias, mapped := range config.ModelExtraction.FamilyAliases {
+			if strings.HasPrefix(firstPart, alias) {
+				return mapped
+			}
+		}
 	}
 
-	for _, known := range knownFamilies {
+	for _, known := range knownDelimiterFamilies {
 		if strings.HasPrefix(firstPart, known) {
 			return known
 		}
@@ -282,12 +427,7 @@ func extractFromDelimiters(modelName string) string {
 // isGenericModelName checks if model name is generic
 func isGenericModelName(modelName string, config *ModelUnificationConfig) bool {
 	modelNameLower := strings.ToLower(modelName)
-	for _, generic := range config.SpecialRules.GenericNames {
-		if modelNameLower == generic {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(config.SpecialRules.GenericNames, modelNameLower)
 }
 
 // isMistralPattern checks if pattern is for mistral/mixtral models
@@ -317,7 +457,7 @@ func extractStandardFamily(pattern PatternConfig, matches []string) (family, var
 }
 
 // parseContextLength handles type-polymorphic context length values from diverse platforms.
-func parseContextLength(value interface{}) int64 {
+func parseContextLength(value any) int64 {
 	switch v := value.(type) {
 	case int64:
 		return v
@@ -335,7 +475,7 @@ func parseContextLength(value interface{}) int64 {
 
 // extractPublisher identifies model creators through metadata, naming conventions,
 // and family-to-publisher mappings.
-func extractPublisher(modelName string, metadata map[string]interface{}) string {
+func extractPublisher(modelName string, metadata map[string]any) string {
 	if metadata != nil {
 		if publisher, ok := metadata["publisher"].(string); ok && publisher != "" {
 			return publisher

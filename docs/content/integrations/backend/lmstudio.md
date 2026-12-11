@@ -227,14 +227,26 @@ LM Studio differs from other backends:
 - **Single Concurrency**: Only one request processed at a time
 - **Fast Response**: No model loading delay during requests
 
+### Model Types and Capabilities
+
+Olla reads each model's `type` (`llm`, `vlm` or `embeddings`) from LM Studio's `/api/v0/models` and derives its capabilities from it:
+
+| LM Studio type | Capabilities |
+|----------------|--------------|
+| `llm` | `text-generation`, `chat`, `completion` |
+| `vlm` | `text-generation`, `vision`, `multimodal`, `image-understanding` |
+| `embeddings` | `embeddings`, `similarity`, `vector-search` (no `text-generation`) |
+
+`/olla/models?type=embeddings` lists the embedding models, and requests that name no model (vision requests, or `/v1/embeddings` with no `model`) are steered to endpoints hosting a model with the matching capability. See [Requests Without a Model Name](../../concepts/model-routing.md#requests-without-a-model-name). Before v0.1.0 the generic `"object": "model"` value in LM Studio's response hid the real type, so these tags were missing.
+
 ### Resource Configuration
 
-The LM Studio profile includes optimised resource settings:
+The LM Studio profile includes optimised resource settings. Olla reads `max_concurrent_requests` as metadata only and does not enforce it; LM Studio's own concurrency settings are what limit parallelism today:
 
 ```yaml
 characteristics:
   timeout: 3m
-  max_concurrent_requests: 1  # LM Studio handles one at a time
+  max_concurrent_requests: 1  # Metadata only, not enforced by Olla
   streaming_support: true
 ```
 
@@ -274,9 +286,9 @@ characteristics:
   
 # Modify resource limits
 resources:
-  concurrency_limits:
+  concurrency_limits:  # metadata only, not enforced
     - min_memory_gb: 0
-      max_concurrent: 1  # Always single-threaded
+      max_concurrent: 1  # Metadata only, not enforced
 ```
 
 See [Profile Configuration](../../concepts/profile-system.md) for complete customisation options.
@@ -317,25 +329,25 @@ characteristics:
 
 **Issue**: Concurrent requests fail
 
-**Solution**: LM Studio processes one request at a time. Use priority load balancing to route overflow to other endpoints:
+**Solution**: Olla does not apply the profile's `max_concurrent_requests` (it is metadata and is not enforced), so requests that arrive together are forwarded to LM Studio up to the proxy's own per-host connection cap. Limit parallelism with LM Studio's own concurrency settings. To spread load, run more than one endpoint serving the model and use `least-connections` or `round-robin`:
 
 ```yaml
 proxy:
-  load_balancer: "priority"
-  
+  load_balancer: "least-connections"
+
 discovery:
   static:
     endpoints:
       - url: "http://localhost:1234"
-        name: "lm-studio"
+        name: "lm-studio-1"
         type: "lm-studio"
-        priority: 100
-        
-      - url: "http://localhost:11434"
-        name: "ollama-backup"
-        type: "ollama"
-        priority: 50  # Fallback for concurrent requests
+
+      - url: "http://other-host:1234"
+        name: "lm-studio-2"
+        type: "lm-studio"
 ```
+
+`priority` balancing with unequal priorities does not help here: it sends every request to the highest-priority healthy endpoints and only moves to a lower tier when those are unhealthy, not when they are busy.
 
 ## Best Practices
 

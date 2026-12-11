@@ -67,7 +67,11 @@ func (m *mockStatusEndpointRepository) Exists(ctx context.Context, endpointURL *
 
 // mockStatusStatsCollector for status endpoint testing
 type mockStatusStatsCollector struct {
-	endpointStats map[string]ports.EndpointStats
+	endpointStats      map[string]ports.EndpointStats
+	proxyStats         ports.ProxyStats
+	modelStats         map[string]ports.ModelStats
+	modelEndpointStats map[string]map[string]ports.EndpointModelStats
+	connectionStats    map[string]int64
 }
 
 func (m *mockStatusStatsCollector) RecordRequest(endpoint *domain.Endpoint, status string, latency time.Duration, bytes int64) {
@@ -80,19 +84,35 @@ func (m *mockStatusStatsCollector) RecordModelRequest(model string, endpoint *do
 }
 func (m *mockStatusStatsCollector) RecordModelError(model string, endpoint *domain.Endpoint, errorType string) {
 }
-func (m *mockStatusStatsCollector) GetModelStats() map[string]ports.ModelStats { return nil }
+func (m *mockStatusStatsCollector) GetModelStats() map[string]ports.ModelStats {
+	if m.modelStats == nil {
+		return make(map[string]ports.ModelStats)
+	}
+	return m.modelStats
+}
 func (m *mockStatusStatsCollector) GetModelEndpointStats() map[string]map[string]ports.EndpointModelStats {
-	return nil
+	if m.modelEndpointStats == nil {
+		return make(map[string]map[string]ports.EndpointModelStats)
+	}
+	return m.modelEndpointStats
 }
 func (m *mockStatusStatsCollector) RecordTranslatorRequest(event ports.TranslatorRequestEvent) {}
 func (m *mockStatusStatsCollector) GetTranslatorStats() map[string]ports.TranslatorStats {
 	return nil
 }
-func (m *mockStatusStatsCollector) GetProxyStats() ports.ProxyStats { return ports.ProxyStats{} }
+func (m *mockStatusStatsCollector) GetProxyStats() ports.ProxyStats { return m.proxyStats }
 func (m *mockStatusStatsCollector) GetSecurityStats() ports.SecurityStats {
 	return ports.SecurityStats{}
 }
-func (m *mockStatusStatsCollector) GetConnectionStats() map[string]int64 { return nil }
+func (m *mockStatusStatsCollector) GetConnectionStats() map[string]int64 {
+	if m.connectionStats == nil {
+		return make(map[string]int64)
+	}
+	return m.connectionStats
+}
+func (m *mockStatusStatsCollector) GetConnectionCount(endpoint string) int64 {
+	return m.connectionStats[endpoint]
+}
 func (m *mockStatusStatsCollector) RecordModelTokens(model string, inputTokens, outputTokens int64) {
 }
 
@@ -240,9 +260,7 @@ func TestEndpointsStatusHandler_Concurrent(t *testing.T) {
 	results := make(chan int, numRequests)
 
 	for range numRequests {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 
 			req := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
 			w := httptest.NewRecorder()
@@ -272,7 +290,7 @@ func TestEndpointsStatusHandler_Concurrent(t *testing.T) {
 			}
 
 			results <- w.Code
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -394,6 +412,82 @@ func TestEndpointsStatusHandler_EmptyEndpoints(t *testing.T) {
 	assert.Empty(t, response.Endpoints)
 }
 
+// C5: equal-priority same-health endpoints must produce a deterministic order
+// across polls. The previous comparator sorted by priority then health class
+// only, and its input came from map iteration, so two endpoints with equal
+// priority in the same health class reordered between polls purely from
+// map-iteration randomisation. The name (then URL) tie-breaker makes the
+// order stable for ties without disturbing the priority/health ordering.
+// Input here is deliberately reverse-alphabetical: against the current
+// comparator (no tie-breaker) insertion sort preserves this input order, so
+// the alphabetical assertion fails until the tie-breaker is added.
+func TestEndpointsStatusHandler_TieBreakerStableOrder(t *testing.T) {
+	endpoints := []*domain.Endpoint{
+		{Name: "zebra", Type: "ollama", URLString: "http://z:11434", Status: domain.StatusHealthy, Priority: 5},
+		{Name: "mango", Type: "ollama", URLString: "http://m:11434", Status: domain.StatusHealthy, Priority: 5},
+		{Name: "alpha", Type: "ollama", URLString: "http://a:11434", Status: domain.StatusHealthy, Priority: 5},
+	}
+
+	app := createTestStatusApplication(endpoints)
+	req := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
+	w := httptest.NewRecorder()
+	app.endpointsStatusHandler(w, req)
+
+	var response EndpointStatusResponse
+	err := json.NewDecoder(w.Body).Decode(&response)
+	require.NoError(t, err)
+
+	require.Len(t, response.Endpoints, 3)
+	assert.Equal(t, "alpha", response.Endpoints[0].Name, "tie-breaker must sort equal-priority same-health endpoints by name")
+	assert.Equal(t, "mango", response.Endpoints[1].Name)
+	assert.Equal(t, "zebra", response.Endpoints[2].Name)
+}
+
+// Regression for the B2/C1 conflict: sanitiseDisplayURL strips query and
+// fragment, so two endpoints that differ only by query string arrive with an
+// identical display URL. Before the ID tie-breaker, the URL-based comparator
+// tied completely on same name+URL and the sort was unstable across polls
+// (input order decided it, and input order comes from map iteration). The ID
+// tie-breaker must still order deterministically because it is derived from
+// the raw, pre-sanitisation URL.
+func TestEndpointsStatusHandler_TieBreakerDeterministicOnCollidingDisplayURL(t *testing.T) {
+	a := &domain.Endpoint{Name: "twin", Type: "ollama", URLString: "http://host:11434?v=a", Status: domain.StatusHealthy, Priority: 5}
+	b := &domain.Endpoint{Name: "twin", Type: "ollama", URLString: "http://host:11434?v=b", Status: domain.StatusHealthy, Priority: 5}
+
+	// The repository's endpoint map is keyed on the raw URL (B2), so a and b
+	// are genuinely distinct entries; GetAll's returned slice order is not
+	// guaranteed the same across polls (real repository backs onto a map). A
+	// correct tie-breaker must pick the same winner regardless of which
+	// order they arrive in - that's what "stable across polls" means. Feed
+	// both input orders and compare the winner by identity (ID), not index.
+	orderings := [][]*domain.Endpoint{{a, b}, {b, a}}
+
+	var firstWinner string
+	for i, endpoints := range orderings {
+		app := createTestStatusApplication(endpoints)
+		req := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
+		w := httptest.NewRecorder()
+		app.endpointsStatusHandler(w, req)
+
+		var response EndpointStatusResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+		require.Len(t, response.Endpoints, 2)
+
+		// The two rows must remain individually identifiable and their
+		// display URLs really do collide - that is the bug this ID exists to
+		// route around.
+		assert.NotEqual(t, response.Endpoints[0].ID, response.Endpoints[1].ID)
+		assert.Equal(t, response.Endpoints[0].URL, response.Endpoints[1].URL, "test setup: display URLs should collide after sanitisation")
+
+		winner := response.Endpoints[0].ID
+		if i == 0 {
+			firstWinner = winner
+		} else {
+			assert.Equal(t, firstWinner, winner, "the same endpoint must sort first regardless of input order (map-iteration order varies across polls)")
+		}
+	}
+}
+
 func TestBuildEndpointSummaryOptimised(t *testing.T) {
 	endpoint := &domain.Endpoint{
 		Name:      "test-endpoint",
@@ -419,7 +513,8 @@ func TestBuildEndpointSummaryOptimised(t *testing.T) {
 
 	app := createTestStatusApplication([]*domain.Endpoint{endpoint})
 
-	summary := app.buildEndpointSummaryOptimised(endpoint, statsMap, modelMap)
+	endpointIDs := buildEndpointIDs([]*domain.Endpoint{endpoint})
+	summary := app.buildEndpointSummaryOptimised(endpoint, statsMap, nil, modelMap, endpointIDs[endpoint.URLString])
 
 	assert.Equal(t, "test-endpoint", summary.Name)
 	assert.Equal(t, "ollama", summary.Type)

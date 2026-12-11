@@ -42,7 +42,8 @@ func (m *mockTranslatorStatsCollector) GetProxyStats() ports.ProxyStats { return
 func (m *mockTranslatorStatsCollector) GetSecurityStats() ports.SecurityStats {
 	return ports.SecurityStats{}
 }
-func (m *mockTranslatorStatsCollector) GetConnectionStats() map[string]int64 { return nil }
+func (m *mockTranslatorStatsCollector) GetConnectionStats() map[string]int64     { return nil }
+func (m *mockTranslatorStatsCollector) GetConnectionCount(endpoint string) int64 { return 0 }
 func (m *mockTranslatorStatsCollector) RecordModelTokens(model string, inputTokens, outputTokens int64) {
 }
 func (m *mockTranslatorStatsCollector) GetEndpointStats() map[string]ports.EndpointStats {
@@ -135,29 +136,31 @@ func createTestTranslatorStatsApplication(translatorStats map[string]ports.Trans
 func TestTranslatorStatsHandler_BasicFunctionality(t *testing.T) {
 	translatorStats := map[string]ports.TranslatorStats{
 		"anthropic": {
-			TranslatorName:                              "anthropic",
-			TotalRequests:                               100,
-			SuccessfulRequests:                          95,
-			FailedRequests:                              5,
-			PassthroughRequests:                         80,
-			TranslationRequests:                         20,
-			StreamingRequests:                           60,
-			NonStreamingRequests:                        40,
-			AverageLatency:                              245,
+			TranslatorName:       "anthropic",
+			TotalRequests:        100,
+			SuccessfulRequests:   95,
+			FailedRequests:       5,
+			PassthroughRequests:  80,
+			TranslationRequests:  20,
+			StreamingRequests:    60,
+			NonStreamingRequests: 40,
+			AverageLatency:       245,
+
 			FallbackNoCompatibleEndpoints:               10,
 			FallbackTranslatorDoesNotSupportPassthrough: 5,
 			FallbackCannotPassthrough:                   5,
 		},
 		"openai": {
-			TranslatorName:                              "openai",
-			TotalRequests:                               50,
-			SuccessfulRequests:                          48,
-			FailedRequests:                              2,
-			PassthroughRequests:                         50,
-			TranslationRequests:                         0,
-			StreamingRequests:                           30,
-			NonStreamingRequests:                        20,
-			AverageLatency:                              150,
+			TranslatorName:       "openai",
+			TotalRequests:        50,
+			SuccessfulRequests:   48,
+			FailedRequests:       2,
+			PassthroughRequests:  50,
+			TranslationRequests:  0,
+			StreamingRequests:    30,
+			NonStreamingRequests: 20,
+			AverageLatency:       150,
+
 			FallbackNoCompatibleEndpoints:               0,
 			FallbackTranslatorDoesNotSupportPassthrough: 0,
 			FallbackCannotPassthrough:                   0,
@@ -445,8 +448,9 @@ func TestTranslatorStatsHandler_ActiveTranslatorCount(t *testing.T) {
 func TestTranslatorStatsHandler_FallbackReasonBreakdown(t *testing.T) {
 	translatorStats := map[string]ports.TranslatorStats{
 		"translator": {
-			TranslatorName:                              "translator",
-			TotalRequests:                               100,
+			TranslatorName: "translator",
+			TotalRequests:  100,
+
 			FallbackNoCompatibleEndpoints:               15,
 			FallbackTranslatorDoesNotSupportPassthrough: 10,
 			FallbackCannotPassthrough:                   5,
@@ -506,9 +510,7 @@ func TestTranslatorStatsHandler_Concurrent(t *testing.T) {
 	results := make(chan int, numRequests)
 
 	for range numRequests {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 
 			req := httptest.NewRequest(http.MethodGet, "/internal/stats/translators", nil)
 			w := httptest.NewRecorder()
@@ -538,7 +540,7 @@ func TestTranslatorStatsHandler_Concurrent(t *testing.T) {
 			}
 
 			results <- w.Code
-		}()
+		})
 	}
 
 	wg.Wait()

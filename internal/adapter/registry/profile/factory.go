@@ -3,7 +3,7 @@ package profile
 import (
 	"fmt"
 	"log/slog"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/thushan/olla/internal/core/domain"
@@ -86,7 +86,7 @@ func (f *Factory) GetAvailableProfiles() []string {
 		}
 	}
 
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -174,6 +174,12 @@ func (f *Factory) buildPrefixLookup() {
 // GetLoader returns the profile loader for testing purposes
 func (f *Factory) GetLoader() *ProfileLoader {
 	return f.loader
+}
+
+// LoadWarnings returns any profile files that were found but failed to load
+// during the most recent load or reload - see ProfileLoader.LoadWarnings.
+func (f *Factory) LoadWarnings() []string {
+	return f.loader.LoadWarnings()
 }
 
 // GetAnthropicSupport implements translator.ProfileLookup interface.

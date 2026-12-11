@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/thushan/olla/internal/adapter/balancer"
@@ -11,6 +12,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/inspector"
 	"github.com/thushan/olla/internal/adapter/registry"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
+	"github.com/thushan/olla/internal/adapter/security"
 	"github.com/thushan/olla/internal/adapter/translator"
 	"github.com/thushan/olla/internal/adapter/translator/anthropic"
 	"github.com/thushan/olla/internal/app/middleware"
@@ -23,33 +25,81 @@ import (
 
 // SecurityAdapters provides middleware for security chain
 type SecurityAdapters struct {
-	securityChain *ports.SecurityChain
-	logger        logger.StyledLogger
+	securityChain    *ports.SecurityChain
+	securityAdapters *security.Adapters // nil when security is not configured
+	logger           logger.StyledLogger
+	throttles        *logger.ThrottleSet // nil in tests; collects the request-log throttles
+
+	// requestLog is built once and shared by every route: the route registry asks for the
+	// chain per route, and a middleware built per route would hold its own rejection
+	// throttle, so a client would get one sampled line per route per window rather than one.
+	requestLog     func(http.Handler) http.Handler
+	requestLogOnce sync.Once
 }
 
-// CreateChainMiddleware creates middleware that applies the full security chain with enhanced logging
-func (s *SecurityAdapters) CreateChainMiddleware() func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		// Chain the middleware: logging -> access logging -> security -> handler
-		withLogging := middleware.EnhancedLoggingMiddleware(s.logger)(next)
-		withAccessLogging := middleware.AccessLoggingMiddleware(s.logger)(withLogging)
+func (s *SecurityAdapters) loggingMiddleware() func(http.Handler) http.Handler {
+	s.requestLogOnce.Do(func() {
+		s.requestLog = middleware.NewCombinedLoggingMiddleware(s.logger, s.throttles)
+	})
+	return s.requestLog
+}
 
+// CreateChainMiddleware creates middleware that applies the full security chain with enhanced logging.
+// When concrete security adapters are available (production path), we delegate to them so that
+// per-validator status codes (429 rate-limit, 413 body-too-large) are preserved. The abstract
+// securityChain path is kept as a fallback for test contexts where only the chain is wired.
+func (s *SecurityAdapters) CreateChainMiddleware(reject security.RejectFunc) func(http.Handler) http.Handler {
+	return s.chain(reject, func(a *security.Adapters) func(http.Handler) http.Handler {
+		return a.CreateChainMiddleware(reject)
+	})
+}
+
+// CreateTranslatorChainMiddleware is CreateChainMiddleware for translator routes, which buffer
+// their bodies and so take the buffering size variant. Rejections are written through reject
+// in the translator's own error format; nil keeps the plain-text responses. bodyLimit is the
+// translator's request cap, which bounds how much of a chunked body is buffered.
+func (s *SecurityAdapters) CreateTranslatorChainMiddleware(reject security.RejectFunc, bodyLimit int64) func(http.Handler) http.Handler {
+	return s.chain(reject, func(a *security.Adapters) func(http.Handler) http.Handler {
+		return a.CreateTranslatorChainMiddleware(reject, bodyLimit)
+	})
+}
+
+func (s *SecurityAdapters) chain(reject security.RejectFunc, concrete func(*security.Adapters) func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		// Wrap with logging so every proxy request is recorded regardless of which
+		// security path runs below.
+		withAccessLogging := s.loggingMiddleware()(next)
+
+		if s.securityAdapters != nil {
+			// Delegate to the concrete adapter chain. It sets the correct status codes
+			// (429 + Retry-After/X-RateLimit-* for rate limiting, 413 for oversized
+			// bodies) rather than flattening everything to 403.
+			concreteChain := concrete(s.securityAdapters)(withAccessLogging)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				concreteChain.ServeHTTP(w, r)
+			})
+		}
+
+		// Fallback: abstract chain only (e.g. unit tests that inject securityChain
+		// directly without wiring the full security.Adapters).
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if s.securityChain != nil {
-				// Create security request from HTTP request
 				secReq := ports.SecurityRequest{
-					ClientID:      r.RemoteAddr, // This would normally be extracted better
+					ClientID:      r.RemoteAddr,
 					Endpoint:      r.URL.Path,
 					Method:        r.Method,
 					BodySize:      r.ContentLength,
-					HeaderSize:    0, // Would need to calculate
+					HeaderSize:    0,
 					Headers:       r.Header,
 					IsHealthCheck: r.URL.Path == "/internal/health",
 				}
 
 				result, err := s.securityChain.Validate(r.Context(), secReq)
 				if err != nil || !result.Allowed {
-					// Write appropriate error response
+					if reject != nil {
+						reject(w, http.StatusForbidden, "Security validation failed")
+						return
+					}
 					http.Error(w, "Security validation failed", http.StatusForbidden)
 					return
 				}
@@ -63,10 +113,18 @@ func (s *SecurityAdapters) CreateChainMiddleware() func(http.Handler) http.Handl
 func (s *SecurityAdapters) CreateRateLimitMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		// Apply enhanced logging for non-proxy routes as well
-		withLogging := middleware.EnhancedLoggingMiddleware(s.logger)(next)
-		withAccessLogging := middleware.AccessLoggingMiddleware(s.logger)(withLogging)
-		return withAccessLogging
+		return s.loggingMiddleware()(next)
 	}
+}
+
+// CreateSizeMiddleware returns a middleware that enforces request-size limits on
+// non-proxy routes. Delegates to the real security adapter when available; returns
+// a pass-through when security is not configured (e.g. in tests).
+func (s *SecurityAdapters) CreateSizeMiddleware() func(http.Handler) http.Handler {
+	if s.securityAdapters != nil {
+		return s.securityAdapters.CreateSizeMiddleware()
+	}
+	return func(next http.Handler) http.Handler { return next }
 }
 
 // Application holds all the dependencies needed for the HTTP handlers
@@ -79,6 +137,7 @@ type Application struct {
 	discoveryService   ports.DiscoveryService
 	repository         domain.EndpointRepository
 	inspectorChain     *inspector.Chain
+	pathInspector      *inspector.PathInspector
 	securityAdapters   *SecurityAdapters
 	routeRegistry      *router.RouteRegistry
 	converterFactory   *converter.ConverterFactory
@@ -89,9 +148,13 @@ type Application struct {
 	// closure so the handler layer does not need to import the balancer package.
 	stickyStatsFn func() *balancer.StickyStats
 	aliasResolver *registry.AliasResolver
-	server        *http.Server
-	errCh         chan error
-	StartTime     time.Time
+	rejectLog     *rejectLogs
+	// throttles holds every rejection-log throttle the application created, so shutdown
+	// can report the tail of a flood that stopped just before it.
+	throttles *logger.ThrottleSet
+	server    *http.Server
+	errCh     chan error
+	StartTime time.Time
 }
 
 // NewApplication creates a new Application instance with all required dependencies
@@ -122,17 +185,28 @@ func NewApplication(
 	// Add path inspector
 	pathInspector := inspectorFactory.CreatePathInspector()
 	inspectorChain.AddInspector(pathInspector)
+	// Create alias resolver for model name aliasing (nil if no aliases configured)
+	aliasResolver := registry.NewAliasResolverWithUnification(cfg.ModelAliases, logger, cfg.ModelRegistry.EnableUnifier)
+	if aliasResolver != nil {
+		logger.Info("Model aliases configured", "alias_count", len(cfg.ModelAliases))
+	}
+
 	// Add body inspector for model extraction
 	bodyInspector, err := inspectorFactory.CreateBodyInspector()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create body inspector: %w", err)
 	}
+	if aliasResolver != nil && cfg.ModelRegistry.EnableUnifier {
+		bodyInspector.SetModelNameCasePreserver(aliasResolver.PreserveModelNameCase)
+	}
 	inspectorChain.AddInspector(bodyInspector)
 
 	// Create security adapters
+	throttles := newThrottleSet()
 	securityAdapters := &SecurityAdapters{
 		securityChain: securityChain,
 		logger:        logger,
+		throttles:     throttles,
 	}
 
 	// Create route registry
@@ -157,19 +231,16 @@ func NewApplication(
 			return nil, fmt.Errorf("invalid Anthropic translator config: %w", err)
 		}
 
-		anthropicTranslator := anthropic.NewTranslator(logger, cfg.Translators.Anthropic)
+		anthropicTranslator, err := anthropic.NewTranslator(logger, cfg.Translators.Anthropic)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Anthropic translator: %w", err)
+		}
 		translatorRegistry.Register("anthropic", anthropicTranslator)
 
 		logger.Info("Registered Anthropic translator",
 			"max_message_size", cfg.Translators.Anthropic.MaxMessageSize)
 	} else {
 		logger.Info("Anthropic translator disabled via configuration")
-	}
-
-	// Create alias resolver for model name aliasing (nil if no aliases configured)
-	aliasResolver := registry.NewAliasResolver(cfg.ModelAliases, logger)
-	if aliasResolver != nil {
-		logger.Info("Model aliases configured", "alias_count", len(cfg.ModelAliases))
 	}
 
 	// Use profile factory directly as it implements the ProfileLookup interface
@@ -185,6 +256,7 @@ func NewApplication(
 		discoveryService:   discoveryService,
 		repository:         repository,
 		inspectorChain:     inspectorChain,
+		pathInspector:      pathInspector,
 		securityAdapters:   securityAdapters,
 		routeRegistry:      routeRegistry,
 		profileFactory:     profileFactory,
@@ -192,6 +264,8 @@ func NewApplication(
 		converterFactory:   converter.NewConverterFactory(),
 		translatorRegistry: translatorRegistry,
 		aliasResolver:      aliasResolver,
+		rejectLog:          newRejectLogs(logger, throttles),
+		throttles:          throttles,
 		server:             server,
 		errCh:              make(chan error, 1),
 		StartTime:          time.Now(),
@@ -206,6 +280,13 @@ func (a *Application) GetRouteRegistry() *router.RouteRegistry {
 // GetSecurityAdapters returns the security adapters for middleware
 func (a *Application) GetSecurityAdapters() *SecurityAdapters {
 	return a.securityAdapters
+}
+
+// FlushRejectLogs writes the pending "repeats suppressed" summaries of the handler,
+// dashboard and request-log throttles. HTTPService calls it after the listener has
+// drained, so rejections that arrived during shutdown are counted.
+func (a *Application) FlushRejectLogs() {
+	a.throttles.Flush()
 }
 
 // GetServer returns the HTTP server instance
@@ -227,6 +308,15 @@ func (a *Application) GetProfileLookup() translator.ProfileLookup {
 // Called by HTTPService when sticky sessions are enabled.
 func (a *Application) SetStickyStatsFn(fn func() *balancer.StickyStats) {
 	a.stickyStatsFn = fn
+}
+
+// SetSecurityAdapters wires the real security.Adapters into the handlers-layer
+// SecurityAdapters so non-proxy routes gain size validation. Called by HTTPService
+// after the SecurityService has finished initialising.
+func (a *Application) SetSecurityAdapters(adapters *security.Adapters) {
+	if a.securityAdapters != nil {
+		a.securityAdapters.securityAdapters = adapters
+	}
 }
 
 func (a *Application) RegisterRoutes() {

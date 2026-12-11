@@ -121,6 +121,34 @@ func TestCollector_RecordConnection(t *testing.T) {
 	}
 }
 
+func TestCollector_GetConnectionCount(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpoint := createTestEndpoint("http://localhost:8080", "local")
+	uri := endpoint.URL.String()
+
+	if got := collector.GetConnectionCount(uri); got != 0 {
+		t.Errorf("unknown endpoint: expected 0, got %d", got)
+	}
+
+	collector.RecordConnection(endpoint, 3)
+	if got := collector.GetConnectionCount(uri); got != 3 {
+		t.Errorf("after +3: expected 3, got %d", got)
+	}
+
+	collector.RecordConnection(endpoint, -1)
+	if got := collector.GetConnectionCount(uri); got != 2 {
+		t.Errorf("after -1: expected 2, got %d", got)
+	}
+
+	// GetConnectionCount must agree with GetConnectionStats for the same key -
+	// the whole point of adding it is to avoid building that map, not to
+	// diverge from what it would have said.
+	full := collector.GetConnectionStats()
+	if got := collector.GetConnectionCount(uri); got != full[uri] {
+		t.Errorf("GetConnectionCount = %d, disagrees with GetConnectionStats()[uri] = %d", got, full[uri])
+	}
+}
+
 func TestCollector_RecordSecurityViolation(t *testing.T) {
 	collector := NewCollector(createTestLogger())
 
@@ -190,6 +218,30 @@ func TestCollector_LatencyMinMax(t *testing.T) {
 	}
 }
 
+// TestCollector_ProxyStatsLatencyBounds is the regression test for GetProxyStats
+// hardcoding MinLatency/MaxLatency to 0: it must report the true min/max across
+// every endpoint, not just one, and must ignore failed requests (which never
+// touch latency bounds, mirroring the per-endpoint behaviour).
+func TestCollector_ProxyStatsLatencyBounds(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpointA := createTestEndpoint("http://localhost:8080", "a")
+	endpointB := createTestEndpoint("http://localhost:8081", "b")
+
+	collector.RecordRequest(endpointA, StatusSuccess, 50*time.Millisecond, 100)
+	collector.RecordRequest(endpointB, StatusSuccess, 10*time.Millisecond, 100) // global min
+	collector.RecordRequest(endpointA, StatusSuccess, 300*time.Millisecond, 100)
+	collector.RecordRequest(endpointB, StatusSuccess, 999*time.Millisecond, 100) // global max
+	collector.RecordRequest(endpointA, StatusFailure, 1*time.Millisecond, 0)     // must not move the bounds
+
+	proxyStats := collector.GetProxyStats()
+	if proxyStats.MinLatency != 10 {
+		t.Errorf("MinLatency = %d, want 10", proxyStats.MinLatency)
+	}
+	if proxyStats.MaxLatency != 999 {
+		t.Errorf("MaxLatency = %d, want 999", proxyStats.MaxLatency)
+	}
+}
+
 func TestCollector_ConcurrentAccess(t *testing.T) {
 	collector := NewCollector(createTestLogger())
 	endpoint := createTestEndpoint("http://localhost:8080", "local")
@@ -212,12 +264,10 @@ func TestCollector_ConcurrentAccess(t *testing.T) {
 
 	// Concurrent connection tracking
 	for range numGoroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			collector.RecordConnection(endpoint, 1)
 			collector.RecordConnection(endpoint, -1)
-		}()
+		})
 	}
 
 	// Concurrent security violations
@@ -356,6 +406,95 @@ func TestCollector_FailedRequestsNoLatency(t *testing.T) {
 	}
 }
 
+// TestCollector_ConnectionOnlyLastUsed pins lastUsed semantics for
+// connection-only updates: a first RecordConnection creates the endpoint with
+// a non-zero lastUsed (a zero value would let TTL cleanup evict an endpoint
+// with live connections), a later connection change must not refresh it, and
+// only a recorded request advances it.
+func TestCollector_ConnectionOnlyLastUsed(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpoint := createTestEndpoint("http://localhost:8080", "local")
+	uri := endpoint.URL.String()
+
+	start := time.Now().UnixNano()
+	collector.RecordConnection(endpoint, 1)
+
+	stats := collector.GetEndpointStats()
+	first, ok := stats[uri]
+	if !ok {
+		t.Fatal("connection-only update must create endpoint stats")
+	}
+	if first.LastUsedNano < start {
+		t.Errorf("lastUsed after first connection-only update = %d, want >= test start %d", first.LastUsedNano, start)
+	}
+
+	// A live-connection endpoint must survive a TTL cleanup pass keyed on
+	// lastUsed; this is the eviction the non-zero creation timestamp prevents.
+	collector.cleanup(time.Now().UnixNano())
+	if _, ok := collector.GetEndpointStats()[uri]; !ok {
+		t.Error("endpoint with a live connection was evicted by TTL cleanup")
+	}
+
+	// A subsequent connection-only update must not refresh lastUsed.
+	time.Sleep(2 * time.Millisecond) // separate the nanosecond clocks, not a sync primitive
+	collector.RecordConnection(endpoint, -1)
+
+	stats = collector.GetEndpointStats()
+	second := stats[uri]
+	if second.LastUsedNano != first.LastUsedNano {
+		t.Errorf("lastUsed refreshed by connection-only update: first %d, second %d", first.LastUsedNano, second.LastUsedNano)
+	}
+
+	// A recorded request does advance it.
+	collector.RecordRequest(endpoint, StatusSuccess, time.Millisecond, 1024)
+	stats = collector.GetEndpointStats()
+	if stats[uri].LastUsedNano <= second.LastUsedNano {
+		t.Errorf("lastUsed not advanced by request: %d, want > %d", stats[uri].LastUsedNano, second.LastUsedNano)
+	}
+}
+
+// TestCollector_MinLatencySentinel pins the -1 "unset" sentinel at both
+// scopes, so an implementation that treats 0 as unset fails: the raw global
+// and per-endpoint values are -1 before any successful sample, and a 0ms
+// first sample followed by a positive one keeps the reported minimum at 0.
+func TestCollector_MinLatencySentinel(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpoint := createTestEndpoint("http://localhost:8080", "local")
+	uri := endpoint.URL.String()
+
+	if got := collector.minLatency.Load(); got != -1 {
+		t.Errorf("global minLatency sentinel before any sample = %d, want -1", got)
+	}
+
+	// A first request that never touches latency bounds (a failure) must
+	// leave the per-endpoint sentinel intact.
+	collector.RecordRequest(endpoint, StatusFailure, 50*time.Millisecond, 0)
+	data, ok := collector.endpoints.Load(uri)
+	if !ok {
+		t.Fatal("request must create endpoint stats")
+	}
+	if got := data.minLatency.Load(); got != -1 {
+		t.Errorf("endpoint minLatency sentinel after failure-only request = %d, want -1", got)
+	}
+	if got := collector.minLatency.Load(); got != -1 {
+		t.Errorf("global minLatency sentinel after failure-only request = %d, want -1", got)
+	}
+
+	// A 0ms sample is a real sample: it replaces the sentinel, and a later
+	// positive sample must not raise the minimum.
+	collector.RecordRequest(endpoint, StatusSuccess, 0, 1024)
+	collector.RecordRequest(endpoint, StatusSuccess, 50*time.Millisecond, 1024)
+
+	stats := collector.GetEndpointStats()[uri]
+	if stats.MinLatency != 0 {
+		t.Errorf("endpoint min latency after 0ms then 50ms = %d, want 0", stats.MinLatency)
+	}
+	proxyStats := collector.GetProxyStats()
+	if proxyStats.MinLatency != 0 {
+		t.Errorf("global min latency after 0ms then 50ms = %d, want 0", proxyStats.MinLatency)
+	}
+}
+
 func TestCollector_RecordDiscovery(t *testing.T) {
 	collector := NewCollector(createTestLogger())
 
@@ -389,5 +528,88 @@ func TestCollector_EmptyStats(t *testing.T) {
 	securityStats := collector.GetSecurityStats()
 	if securityStats.RateLimitViolations != 0 {
 		t.Errorf("Expected 0 rate limit violations, got %d", securityStats.RateLimitViolations)
+	}
+}
+
+// TestRecordRateLimitedIP_CapBounded verifies that inserting more than
+// MaxUniqueRateLimitedIPs distinct IPs does not grow the map beyond the cap.
+// A flood attack must not cause unbounded memory growth.
+func TestRecordRateLimitedIP_CapBounded(t *testing.T) {
+	t.Parallel()
+
+	collector := NewCollector(createTestLogger())
+
+	// Flood with twice the cap to prove the ceiling holds.
+	for i := range MaxUniqueRateLimitedIPs * 2 {
+		collector.recordRateLimitedIP(string(rune('A'+i%26)) + "-" + string(rune('0'+i%10)))
+	}
+
+	collector.securityMu.RLock()
+	size := len(collector.uniqueRateLimitedIPs)
+	collector.securityMu.RUnlock()
+
+	if size > MaxUniqueRateLimitedIPs {
+		t.Errorf("map size %d exceeds cap %d", size, MaxUniqueRateLimitedIPs)
+	}
+}
+
+// TestRecordRateLimitedIP_AgeEviction verifies that entries older than one hour
+// are removed by the periodic cleanup and GetSecurityStats reports an updated count.
+func TestRecordRateLimitedIP_AgeEviction(t *testing.T) {
+	t.Parallel()
+
+	collector := NewCollector(createTestLogger())
+
+	// Manually insert an expired entry directly.
+	collector.securityMu.Lock()
+	old := time.Now().Add(-2 * time.Hour).UnixNano()
+	collector.uniqueRateLimitedIPs["expired-ip"] = old
+	collector.securityMu.Unlock()
+
+	// Force cleanup by resetting lastIPCleanup to zero so the threshold is exceeded.
+	collector.lastIPCleanup.Store(0)
+	collector.cleanupOldRateLimitedIPs(time.Now().UnixNano())
+
+	stats := collector.GetSecurityStats()
+	if stats.UniqueRateLimitedIPs != 0 {
+		t.Errorf("expected 0 unique IPs after eviction, got %d", stats.UniqueRateLimitedIPs)
+	}
+}
+
+// TestRecordRateLimitedIP_ConcurrentRace exercises concurrent inserts and reads
+// under the -race detector to prove no data races on the map.
+func TestRecordRateLimitedIP_ConcurrentRace(t *testing.T) {
+	t.Parallel()
+
+	collector := NewCollector(createTestLogger())
+	const goroutines = 20
+	const iters = 500
+
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				collector.RecordSecurityViolation(ports.SecurityViolation{
+					ViolationType: constants.ViolationRateLimit,
+					ClientID:      string(rune('A'+id)) + string(rune('0'+i%10)),
+				})
+			}
+		}(g)
+	}
+	// Concurrent readers.
+	for range 4 {
+		wg.Go(func() {
+			for range iters {
+				_ = collector.GetSecurityStats()
+			}
+		})
+	}
+	wg.Wait()
+
+	stats := collector.GetSecurityStats()
+	if stats.UniqueRateLimitedIPs > MaxUniqueRateLimitedIPs {
+		t.Errorf("map size %d exceeds cap %d under concurrent load", stats.UniqueRateLimitedIPs, MaxUniqueRateLimitedIPs)
 	}
 }

@@ -1,22 +1,30 @@
 package router
 
 import (
-	"context"
+	"cmp"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 
 	"github.com/pterm/pterm"
+	"github.com/thushan/olla/internal/adapter/security"
 	"github.com/thushan/olla/internal/core/constants"
 	"github.com/thushan/olla/internal/logger"
 )
 
 type RouteInfo struct {
 	Handler     http.HandlerFunc
+	Reject      security.RejectFunc
 	Description string
 	Method      string
 	Order       int
 	IsProxy     bool
+	// IsTranslator marks an inference route served by an API translator. It gets
+	// the same rate and size limits as proxy routes, with rejections written by Reject.
+	IsTranslator bool
+	// BodyLimit is the translator's own request cap, used to bound how much of a chunked
+	// body the size middleware buffers. Zero means no cap beyond the server-wide one.
+	BodyLimit int64
 }
 
 type RouteRegistry struct {
@@ -43,10 +51,24 @@ func (r *RouteRegistry) RegisterWithMethod(route string, handler http.HandlerFun
 
 func (r *RouteRegistry) RegisterProxyRoute(route string, handler http.HandlerFunc, description string, method string) {
 	wrappedHandler := func(w http.ResponseWriter, req *http.Request) {
-		ctx := context.WithValue(req.Context(), constants.ContextRoutePrefixKey, route)
+		ctx := constants.WithRoutePrefix(req.Context(), route)
 		handler(w, req.WithContext(ctx))
 	}
 	r.registerWithMethod(route, wrappedHandler, description, method, true)
+}
+
+// RegisterTranslatorRoute registers a route served by an API translator (for example
+// /olla/anthropic/v1/messages). These are inference entry points, so they sit behind
+// the same rate and size limits as proxy routes. reject lets the translator answer a
+// rejection in its own error schema; nil falls back to plain text. bodyLimit is the
+// translator's request cap (0 for none).
+func (r *RouteRegistry) RegisterTranslatorRoute(route string, handler http.HandlerFunc, description, method string, reject security.RejectFunc, bodyLimit int64) {
+	r.registerWithMethod(route, handler, description, method, false)
+	info := r.routes[route]
+	info.IsTranslator = true
+	info.Reject = reject
+	info.BodyLimit = bodyLimit
+	r.routes[route] = info
 }
 
 func (r *RouteRegistry) registerWithMethod(route string, handler http.HandlerFunc, description, method string, isProxy bool) {
@@ -89,8 +111,8 @@ func (r *RouteRegistry) logRoutesTable() {
 		})
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].order < entries[j].order
+	slices.SortFunc(entries, func(a, b routeEntry) int {
+		return cmp.Compare(a.order, b.order)
 	})
 
 	tableData := [][]string{
@@ -114,48 +136,27 @@ func (r *RouteRegistry) GetRoutes() map[string]RouteInfo {
 	return r.routes
 }
 
-func (r *RouteRegistry) WireUpWithMiddleware(mux *http.ServeMux, sizeLimiter interface{}, rateLimiter interface{}) {
-	type middlewareFunc interface {
-		Middleware(http.Handler) http.Handler
-	}
-
-	type rateLimiterFunc interface {
-		Middleware(bool) func(http.Handler) http.Handler
-	}
-
-	sizeMiddleware, hasSizeMiddleware := sizeLimiter.(middlewareFunc)
-	rateMiddleware, hasRateMiddleware := rateLimiter.(rateLimiterFunc)
-
-	if !hasSizeMiddleware && !hasRateMiddleware {
-		r.WireUp(mux)
-		return
-	}
-
-	for route, info := range r.routes {
-		var handler http.Handler = info.Handler
-
-		if info.IsProxy {
-			if hasRateMiddleware {
-				handler = rateMiddleware.Middleware(false)(handler)
-			}
-			if hasSizeMiddleware {
-				handler = sizeMiddleware.Middleware(handler)
-			}
-			mux.Handle(route, handler)
-		} else {
-			if hasRateMiddleware {
-				handler = rateMiddleware.Middleware(true)(handler)
-			}
-			mux.Handle(route, handler)
-		}
-	}
-	r.logRoutesTable()
-}
-
-func (r *RouteRegistry) WireUpWithSecurityChain(mux *http.ServeMux, securityAdapters interface{}) {
+func (r *RouteRegistry) WireUpWithSecurityChain(mux *http.ServeMux, securityAdapters any) {
 	type securityAdapterProvider interface {
-		CreateChainMiddleware() func(http.Handler) http.Handler
+		CreateChainMiddleware(reject security.RejectFunc) func(http.Handler) http.Handler
 		CreateRateLimitMiddleware() func(http.Handler) http.Handler
+	}
+
+	// Optional: the chain for translator routes (buffering size variant), with rejections
+	// written in the translator's own error format.
+	type translatorChainProvider interface {
+		CreateTranslatorChainMiddleware(reject security.RejectFunc, bodyLimit int64) func(http.Handler) http.Handler
+	}
+
+	// Optional: size validation for non-proxy routes. The full security chain
+	// (proxy routes) already includes size enforcement; this ensures non-proxy
+	// routes (status, health, stats) are also protected against oversized bodies.
+	// Rate limiting on non-proxy routes is intentionally omitted: these endpoints
+	// are internal/observability-only and applying a per-IP token bucket would
+	// complicate operations without meaningful security benefit. Translator routes
+	// are inference entry points, not observability, so they take the proxy chain.
+	type sizeMiddlewareProvider interface {
+		CreateSizeMiddleware() func(http.Handler) http.Handler
 	}
 
 	adapters, hasAdapters := securityAdapters.(securityAdapterProvider)
@@ -165,14 +166,31 @@ func (r *RouteRegistry) WireUpWithSecurityChain(mux *http.ServeMux, securityAdap
 		return
 	}
 
+	sizeProvider, hasSizeMiddleware := securityAdapters.(sizeMiddlewareProvider)
+
 	for route, info := range r.routes {
 		var handler http.Handler = info.Handler
 
-		if info.IsProxy {
-			handler = adapters.CreateChainMiddleware()(handler)
+		if info.IsProxy || info.IsTranslator {
+			chain := adapters.CreateChainMiddleware(info.Reject)
+			if tc, ok := securityAdapters.(translatorChainProvider); ok && info.IsTranslator {
+				chain = tc.CreateTranslatorChainMiddleware(info.Reject, info.BodyLimit)
+			}
+			handler = chain(handler)
 			mux.Handle(route, handler)
 		} else {
+			// Non-proxy routes (status, health, stats) get logging via
+			// CreateRateLimitMiddleware. Size validation is added on top when the
+			// adapter supports it, running before the rate-limit/logging wrap so
+			// oversized requests are rejected before consuming any quota or log budget.
+			// Rate limiting itself is intentionally not enforced on these internal
+			// endpoints; they are operational/observability-only and applying a
+			// per-IP token bucket would complicate deployments without meaningful
+			// security gain.
 			handler = adapters.CreateRateLimitMiddleware()(handler)
+			if hasSizeMiddleware {
+				handler = sizeProvider.CreateSizeMiddleware()(handler)
+			}
 			mux.Handle(route, handler)
 		}
 	}

@@ -29,8 +29,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,10 +38,9 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 
 	"github.com/thushan/olla/internal/adapter/health"
-	"github.com/thushan/olla/internal/adapter/proxy/common"
 	proxyconfig "github.com/thushan/olla/internal/adapter/proxy/config"
 	"github.com/thushan/olla/internal/adapter/proxy/core"
-	"github.com/thushan/olla/internal/app/middleware"
+	"github.com/thushan/olla/internal/adapter/resilience"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
 	"github.com/thushan/olla/internal/logger"
@@ -60,19 +57,30 @@ const (
 
 	// Circuit breaker threshold higher than health checker for tolerance
 	circuitBreakerThreshold = 5 // vs health.DefaultCircuitBreakerThreshold (3)
+
+	// HalfOpenStaleness bounds how long a single in-flight half-open probe can
+	// gate out further probes before the slot is handed to a replacement caller.
+	// This governs proxied inference requests, not health probes: TTFT alone
+	// routinely exceeds a second on a cold or busy backend, and engine-side
+	// timeouts run to minutes, so a sub-second window (as used by the health
+	// checker's own sub-second /health probes) would misclassify a healthy
+	// streaming probe as hung. 30s is sized to the same order of magnitude as
+	// ResponseHeaderTimeout - long enough that a normal inference response
+	// header arrives well within it, short enough that a truly hung probe
+	// doesn't wedge the endpoint for long. Deliberately not copied from
+	// health.CircuitBreaker, whose constant answers a different question.
+	HalfOpenStaleness = 30 * time.Second
 )
 
 // Service implements the Olla proxy - optimised for high performance and resilience
 type Service struct {
 	*core.BaseProxyComponents
 
-	// Object pools for zero-allocation operations
-	bufferPool  *pool.Pool[*[]byte]
-	requestPool *pool.Pool[*requestContext]
-	errorPool   *pool.Pool[*errorContext]
+	// Buffer pool for streaming
+	bufferPool *pool.Pool[*[]byte]
 
 	transport     *http.Transport
-	configuration *Configuration
+	configuration atomic.Pointer[Configuration]
 	retryHandler  *core.RetryHandler
 
 	cleanupTicker *time.Ticker
@@ -93,45 +101,13 @@ type connectionPool struct {
 	healthy   int64 // atomic: 0=unhealthy, 1=healthy
 }
 
-// circuitBreaker prevents overwhelming failing endpoints
-type circuitBreaker struct {
-	failures    int64 // atomic
-	lastFailure int64 // atomic
-	state       int64 // atomic: 0=closed, 1=open, 2=half-open
-	threshold   int64
-}
-
-// requestContext contains per-request data from our object pool
-type requestContext struct {
-	requestID string
-	startTime time.Time
-	endpoint  string
-	targetURL string
-}
-
-func (r *requestContext) Reset() {
-	r.requestID = ""
-	r.startTime = time.Time{}
-	r.endpoint = ""
-	r.targetURL = ""
-}
-
-// errorContext provides rich error information without allocations
-type errorContext struct {
-	err       error
-	context   string
-	duration  time.Duration
-	code      int
-	allocated bool
-}
-
-func (e *errorContext) Reset() {
-	e.err = nil
-	e.context = ""
-	e.duration = 0
-	e.code = 0
-	e.allocated = false
-}
+// circuitBreaker is a local alias for the shared closed/open/half-open state
+// machine in internal/adapter/resilience - kept as a distinct name so this
+// package's call sites and tests don't need renaming. See GetCircuitBreaker
+// for the threshold/openDuration this package configures it with, and the
+// comment above IsOpen's old home (now on resilience.Breaker) for why a
+// second, independent copy of this state machine existed here at all.
+type circuitBreaker = resilience.Breaker
 
 // NewService creates a new Olla proxy service
 func NewService(
@@ -159,7 +135,7 @@ func NewService(
 		configuration.IdleConnTimeout = proxyconfig.OllaDefaultIdleConnTimeout
 	}
 	if configuration.ReadTimeout == 0 {
-		configuration.ReadTimeout = proxyconfig.DefaultReadTimeout
+		configuration.ReadTimeout = proxyconfig.OllaDefaultReadTimeout
 	}
 
 	base := core.NewBaseProxyComponents(discoveryService, selector, statsCollector, metricsExtractor, logger)
@@ -172,35 +148,19 @@ func NewService(
 		return nil, fmt.Errorf("failed to create buffer pool: %w", err)
 	}
 
-	requestPool, err := pool.NewLitePool(func() *requestContext {
-		return &requestContext{}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request pool: %w", err)
-	}
-
-	errorPool, err := pool.NewLitePool(func() *errorContext {
-		return &errorContext{}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create error pool: %w", err)
-	}
-
 	transport := createOptimisedTransport(configuration)
 
 	service := &Service{
 		BaseProxyComponents: base,
 		bufferPool:          bufferPool,
-		requestPool:         requestPool,
-		errorPool:           errorPool,
 		transport:           transport,
-		configuration:       configuration,
-		retryHandler:        core.NewRetryHandler(discoveryService, logger),
+		retryHandler:        core.NewRetryHandler(discoveryService, logger, core.WithRetryPolicy(configuration.GetRetryPolicy())),
 		circuitBreakers:     *xsync.NewMap[string, *circuitBreaker](),
 		endpointPools:       *xsync.NewMap[string, *connectionPool](),
 		cleanupTicker:       time.NewTicker(5 * time.Minute),
 		cleanupStop:         make(chan struct{}),
 	}
+	service.configuration.Store(configuration)
 
 	// Start cleanup goroutine
 	go service.cleanupLoop()
@@ -221,8 +181,8 @@ func createOptimisedTransport(config *Configuration) *http.Transport {
 		ResponseHeaderTimeout: config.GetResponseHeaderTimeout(),
 		// Olla targets local inference backends; outbound proxy env vars are not
 		// honoured here because they would route credentialled requests through an
-		// intermediary on plain HTTP. Health probes (no credentials) keep the proxy
-		// so corporate monitoring infra still works for connectivity checks.
+		// intermediary on plain HTTP. The health checker and model discovery follow
+		// the same policy (adapter/factory.NewBackendHTTPClient).
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialer := &net.Dialer{
 				Timeout:   config.GetConnectionTimeout(),
@@ -246,71 +206,65 @@ func createOptimisedTransport(config *Configuration) *http.Transport {
 	}
 }
 
-// getOrCreateEndpointPool returns a connection pool for the endpoint
+// Configuration returns the effective, fully-defaulted configuration currently in
+// use. Exposed for diagnostics and for tests that verify factory-supplied defaults
+// actually reach the engine rather than getting overwritten upstream.
+func (s *Service) Configuration() *Configuration {
+	return s.configuration.Load()
+}
+
+// getOrCreateEndpointPool returns a connection pool for the endpoint.
+// LoadOrCompute guarantees the transport is constructed at most once per endpoint key,
+// preventing wasted allocations when multiple goroutines race on first use.
 func (s *Service) getOrCreateEndpointPool(endpoint string) *connectionPool {
-	if pool, ok := s.endpointPools.Load(endpoint); ok {
-		atomic.StoreInt64(&pool.lastUsed, time.Now().UnixNano())
-		return pool
-	}
-
-	newPool := &connectionPool{
-		transport: createOptimisedTransport(s.configuration),
-		lastUsed:  time.Now().UnixNano(),
-		healthy:   1,
-	}
-
-	actual, _ := s.endpointPools.LoadOrStore(endpoint, newPool)
-	return actual
+	cfg := s.configuration.Load()
+	pool, _ := s.endpointPools.LoadOrCompute(endpoint, func() (*connectionPool, bool) {
+		return &connectionPool{
+			transport: createOptimisedTransport(cfg),
+			lastUsed:  time.Now().UnixNano(),
+			healthy:   1,
+		}, false
+	})
+	atomic.StoreInt64(&pool.lastUsed, time.Now().UnixNano())
+	return pool
 }
 
-// GetCircuitBreaker returns the circuit breaker for an endpoint (exported for testing)
+// GetCircuitBreaker returns the circuit breaker for an endpoint (exported for testing).
+// LoadOrCompute guarantees exactly one circuitBreaker is created per endpoint even
+// under concurrent first-use, avoiding a redundant allocation race.
 func (s *Service) GetCircuitBreaker(endpoint string) *circuitBreaker {
-	if cb, ok := s.circuitBreakers.Load(endpoint); ok {
-		return cb
-	}
-
-	newCB := &circuitBreaker{
-		threshold: circuitBreakerThreshold,
-		state:     0, // closed
-	}
-
-	actual, _ := s.circuitBreakers.LoadOrStore(endpoint, newCB)
-	return actual
+	cb, _ := s.circuitBreakers.LoadOrCompute(endpoint, func() (*circuitBreaker, bool) {
+		return resilience.New(resilience.Config{
+			FailureThreshold: circuitBreakerThreshold,
+			OpenDuration:     health.DefaultCircuitBreakerTimeout,
+		}), false
+	})
+	return cb
 }
 
-// Circuit breaker methods
-func (cb *circuitBreaker) IsOpen() bool {
-	state := atomic.LoadInt64(&cb.state)
-	if state != 1 {
-		return false
-	}
-
-	// Check if timeout has passed
-	lastFailure := atomic.LoadInt64(&cb.lastFailure)
-	if time.Since(time.Unix(0, lastFailure)) > health.DefaultCircuitBreakerTimeout {
-		// Try half-open state
-		if atomic.CompareAndSwapInt64(&cb.state, 1, 2) {
-			// State transition: Open -> Half-open
-			return false
-		}
-	}
-
-	return true
-}
-
-func (cb *circuitBreaker) RecordSuccess() {
-	atomic.StoreInt64(&cb.failures, 0)
-	atomic.StoreInt64(&cb.state, 0) // closed
-}
-
-func (cb *circuitBreaker) RecordFailure() {
-	failures := atomic.AddInt64(&cb.failures, 1)
-	atomic.StoreInt64(&cb.lastFailure, time.Now().UnixNano())
-
-	if failures >= cb.threshold {
-		atomic.StoreInt64(&cb.state, 1) // open
-	}
-}
+// Circuit breaker usage
+//
+// This is the second of two layers of failure protection, and it rarely
+// gets the chance to open on the most common failure class: a
+// connection-refused error is handled one layer up, in
+// core.RetryHandler.handleConnectionFailure, which demotes the endpoint to
+// offline via the health-check path after a single failure - well before
+// this breaker's 5-failure threshold could accumulate. That demotion is
+// intentional layering, not something that makes this breaker redundant: it
+// governs a different failure class. A backend that accepts the TCP
+// connection but then hangs or blows past ResponseHeaderTimeout never hits
+// handleConnectionFailure at all (the connection succeeded), so this
+// breaker is what actually protects against that class in practice -
+// hangs and slow/unresponsive backends, not down ones.
+//
+// The state machine itself (closed/open/half-open, single-flight probe
+// gating, stale-handover, ABA-safe attempt tokens) lives in
+// resilience.Breaker, shared with adapter/health's circuit breaker - see
+// that package for the mechanics. Call sites here pass HalfOpenStaleness
+// (see its doc comment above) as the probe-staleness window on every
+// IsOpen call, since that value is fixed per endpoint in this package
+// rather than derived per call the way adapter/health derives it from
+// CheckTimeout.
 
 // ProxyRequest handles incoming HTTP requests
 func (s *Service) ProxyRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, stats *ports.RequestStats, rlog logger.StyledLogger) error {
@@ -327,50 +281,6 @@ func (s *Service) ProxyRequestToEndpoints(ctx context.Context, w http.ResponseWr
 	return s.ProxyRequestToEndpointsWithRetry(ctx, w, r, endpoints, stats, rlog)
 }
 
-// handlePanic handles panic recovery in proxy requests
-func (s *Service) handlePanic(ctx context.Context, w http.ResponseWriter, r *http.Request, stats *ports.RequestStats, rlog logger.StyledLogger, rec interface{}, err *error) {
-	s.RecordFailure(ctx, nil, time.Since(stats.StartTime), fmt.Errorf("panic: %v", rec))
-
-	*err = fmt.Errorf("proxy panic recovered after %.1fs: %v", time.Since(stats.StartTime).Seconds(), rec)
-	rlog.Error("proxy request panic recovered",
-		"panic", rec,
-		"method", r.Method,
-		"path", r.URL.Path,
-		"stack", string(debug.Stack()))
-
-	if w.Header().Get(constants.HeaderContentType) == "" {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
-// selectEndpointWithCircuitBreaker selects an endpoint that has a healthy circuit breaker
-func (s *Service) selectEndpointWithCircuitBreaker(endpoints []*domain.Endpoint, rlog logger.StyledLogger) (*domain.Endpoint, *circuitBreaker) {
-	for _, ep := range endpoints {
-		cb := s.GetCircuitBreaker(ep.Name)
-		stateBefore := atomic.LoadInt64(&cb.state)
-		if !cb.IsOpen() {
-			stateAfter := atomic.LoadInt64(&cb.state)
-			// Log state transition if it changed (Open -> Half-open)
-			if stateBefore == 1 && stateAfter == 2 {
-				rlog.Info("Circuit breaker entering half-open state",
-					"endpoint", ep.Name,
-					"timeout", health.DefaultCircuitBreakerTimeout)
-			}
-			return ep, cb
-		}
-		// Log when skipping endpoint due to open circuit breaker
-		rlog.Debug("Skipping endpoint due to open circuit breaker",
-			"endpoint", ep.Name,
-			"failures", atomic.LoadInt64(&cb.failures))
-	}
-	return nil, nil
-}
-
-// buildTargetURL builds the target URL for the proxy request
-func (s *Service) buildTargetURL(r *http.Request, endpoint *domain.Endpoint) *url.URL {
-	return common.BuildTargetURL(r, endpoint, s.configuration.GetProxyPrefix())
-}
-
 // prepareProxyRequest creates and prepares the proxy request with headers.
 // endpoint is passed through so CopyHeaders can apply per-endpoint auth and custom headers.
 func (s *Service) prepareProxyRequest(ctx context.Context, r *http.Request, targetURL *url.URL, endpoint *domain.Endpoint, stats *ports.RequestStats) (*http.Request, error) {
@@ -378,6 +288,9 @@ func (s *Service) prepareProxyRequest(ctx context.Context, r *http.Request, targ
 	if err != nil {
 		return nil, err
 	}
+	// NewRequest only sets GetBody for stdlib reader types; without it the
+	// transport cannot replay a POST it failed to write on a stale connection.
+	proxyReq.GetBody = r.GetBody
 
 	// Copy headers
 	headerStart := time.Now()
@@ -385,8 +298,8 @@ func (s *Service) prepareProxyRequest(ctx context.Context, r *http.Request, targ
 	stats.HeaderProcessingMs = time.Since(headerStart).Milliseconds()
 
 	// Add model header
-	if model, ok := ctx.Value(constants.ContextModelKey).(string); ok && model != "" {
-		proxyReq.Header.Set("X-Model", model)
+	if model, ok := constants.GetModel(ctx); ok && model != "" {
+		proxyReq.Header.Set(constants.HeaderXModel, model)
 		stats.Model = model
 	}
 
@@ -396,181 +309,51 @@ func (s *Service) prepareProxyRequest(ctx context.Context, r *http.Request, targ
 	return proxyReq, nil
 }
 
-// executeBackendRequest executes the request to the backend
-func (s *Service) executeBackendRequest(ctx context.Context, endpoint *domain.Endpoint, proxyReq *http.Request, cb *circuitBreaker, stats *ports.RequestStats, rlog logger.StyledLogger) (*http.Response, error) {
-	// Get connection pool for this endpoint
-	pool := s.getOrCreateEndpointPool(endpoint.Name)
-
-	// Execute request
-	rlog.Debug("making round-trip request", "target", proxyReq.URL.String())
-	backendStart := time.Now()
-	resp, err := pool.transport.RoundTrip(proxyReq)
-	stats.BackendResponseMs = time.Since(backendStart).Milliseconds()
-
-	if err != nil {
-		// Record failure and check if circuit breaker opened
-		failuresBefore := atomic.LoadInt64(&cb.failures)
-		cb.RecordFailure()
-		failuresAfter := atomic.LoadInt64(&cb.failures)
-
-		// Log if circuit breaker just opened (critical for monitoring)
-		if failuresBefore < cb.threshold && failuresAfter >= cb.threshold {
-			rlog.Warn("Circuit breaker opened",
-				"endpoint", endpoint.Name,
-				"failures", failuresAfter,
-				"threshold", cb.threshold,
-				"error", err)
-		}
-
-		rlog.Error("round-trip failed", "error", err)
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), err)
-
-		// Publish circuit breaker event if opened
-		if cb.IsOpen() {
-			s.PublishEvent(core.ProxyEvent{
-				Type:      core.EventTypeCircuitBreaker,
-				RequestID: stats.RequestID,
-				Endpoint:  endpoint.Name,
-				Error:     err,
-				Duration:  time.Since(stats.StartTime),
-			})
-		}
-
-		duration := time.Since(stats.StartTime)
-		return nil, common.MakeUserFriendlyError(err, duration, "backend", s.configuration.GetResponseTimeout())
-	}
-
-	return resp, nil
-}
-
-// handleSuccessfulResponse handles the successful response from the backend
-func (s *Service) handleSuccessfulResponse(ctx context.Context, w http.ResponseWriter, r *http.Request, resp *http.Response, endpoint *domain.Endpoint, cb *circuitBreaker, stats *ports.RequestStats, rlog logger.StyledLogger) error {
-	// Get context logger for this function scope
-	ctxLogger := middleware.GetLogger(ctx)
-	// Circuit breaker success
-	stateBefore := atomic.LoadInt64(&cb.state)
-	cb.RecordSuccess()
-	stateAfter := atomic.LoadInt64(&cb.state)
-
-	// Log state transition if circuit breaker closed
-	if stateBefore != 0 && stateAfter == 0 {
-		rlog.Info("Circuit breaker closed after successful request",
-			"endpoint", endpoint.Name,
-			"previous_state", map[int64]string{1: "open", 2: "half-open"}[stateBefore])
-	}
-
-	rlog.Debug("round-trip success", "status", resp.StatusCode)
-
-	core.SetResponseHeaders(w, stats, endpoint)
-	core.SetStickySessionHeaders(w, r)
-
-	// Copy response headers, stripping any sensitive headers the upstream may reflect
-	core.CopyResponseHeaders(w.Header(), resp.Header, endpoint)
-
-	w.WriteHeader(resp.StatusCode)
-
-	// start streaming the response body
-	rlog.Debug("starting response stream")
-	streamStart := time.Now()
-	stats.FirstDataMs = time.Since(stats.StartTime).Milliseconds()
-
-	buffer := s.bufferPool.Get()
-	defer s.bufferPool.Put(buffer)
-
-	// Separate client and upstream contexts for proper cancellation handling
-	// Only create a different context if needed to avoid allocations
-	upstreamCtx := ctx
-	if resp != nil && resp.Request != nil {
-		upstreamCtx = resp.Request.Context()
-	}
-
-	// Use r.Context() for client context and upstreamCtx for upstream context
-	bytesWritten, lastChunk, streamErr := s.streamResponse(r.Context(), upstreamCtx, w, resp, *buffer, rlog)
-	stats.StreamingMs = time.Since(streamStart).Milliseconds()
-	stats.TotalBytes = bytesWritten
-
-	if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
-		rlog.Debug("streaming error", "error", streamErr, "bytes_written", bytesWritten)
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), streamErr)
-		return common.MakeUserFriendlyError(streamErr, time.Since(stats.StartTime), "streaming", s.configuration.GetResponseTimeout())
-	}
-
-	// Extract metrics from response if available
-	core.ExtractProviderMetrics(ctx, s.MetricsExtractor, lastChunk, endpoint, stats, rlog, "Olla")
-
-	// stats update
-	duration := time.Since(stats.StartTime)
-	s.RecordSuccess(endpoint, duration.Milliseconds(), int64(bytesWritten))
-
-	stats.EndTime = time.Now()
-	stats.Latency = duration.Milliseconds()
-
-	// Log detailed completion metrics at Debug level to reduce redundancy
-	if ctxLogger != nil {
-		ctxLogger.Debug("Olla proxy metrics",
-			"endpoint", endpoint.Name,
-			"latency_ms", stats.Latency,
-			"processing_ms", stats.RequestProcessingMs,
-			"backend_ms", stats.BackendResponseMs,
-			"first_data_ms", stats.FirstDataMs,
-			"streaming_ms", stats.StreamingMs,
-			"selection_ms", stats.SelectionMs,
-			"header_ms", stats.HeaderProcessingMs,
-			"total_bytes", stats.TotalBytes,
-			"bytes_formatted", middleware.FormatBytes(int64(stats.TotalBytes)),
-			"status", resp.StatusCode,
-			"request_id", middleware.GetRequestID(ctx))
-	} else {
-		rlog.Debug("proxy request completed",
-			"endpoint", endpoint.Name,
-			"latency_ms", stats.Latency,
-			"processing_ms", stats.RequestProcessingMs,
-			"backend_ms", stats.BackendResponseMs,
-			"first_data_ms", stats.FirstDataMs,
-			"streaming_ms", stats.StreamingMs,
-			"selection_ms", stats.SelectionMs,
-			"header_ms", stats.HeaderProcessingMs,
-			"total_bytes", stats.TotalBytes,
-			"status", resp.StatusCode)
-	}
-
-	return nil
-}
-
 // streamResponse performs buffered streaming with backpressure handling
 func (s *Service) streamResponse(clientCtx, upstreamCtx context.Context, w http.ResponseWriter, resp *http.Response, buffer []byte, rlog logger.StyledLogger) (int, []byte, error) {
 	state := &streamState{}
+	// Snapshot configuration once for the lifetime of this stream so all reads
+	// within the loop see a coherent config even if UpdateConfig runs concurrently.
+	cfg := s.configuration.Load()
+	readTimeout := cfg.GetReadTimeout()
+
 	// Use http.ResponseController for modern flush handling (Go 1.20+)
 	// Provides better error handling and cleaner API than type assertion
 	rc := http.NewResponseController(w)
-	isStreaming := core.AutoDetectStreamingMode(clientCtx, resp, s.configuration.GetProxyProfile())
+	isStreaming := core.AutoDetectStreamingMode(clientCtx, resp, cfg.GetProxyProfile())
 
-	// Pre-allocate timer to avoid allocations in hot path
-	readDeadline := time.NewTimer(s.configuration.GetReadTimeout())
-	defer readDeadline.Stop()
+	// A blocked resp.Body.Read cannot observe a timer channel, so the silence
+	// timer closes the body instead: the Read then returns and the stall is
+	// reported below. One timer for the whole stream, re-armed around each read,
+	// so the hot path spawns no goroutines. Closing the body (not cancelling
+	// the request context) keeps IsClientAbort false: this is the backend's fault.
+	var stalled atomic.Bool
+	silence := time.AfterFunc(readTimeout, func() {
+		stalled.Store(true)
+		_ = resp.Body.Close()
+	})
+	defer silence.Stop()
 
 	for {
 		// Check for context cancellation
-		if err := s.checkContexts(clientCtx, upstreamCtx, readDeadline, state, rlog); err != nil {
+		if err := s.checkContexts(clientCtx, upstreamCtx, state, rlog); err != nil {
 			return state.totalBytes, state.lastChunk, err
 		}
 
-		// Reset timer for next read (drain if already fired to prevent race)
-		// this only applies to Olla as Sherpa has a different streaming model
-		// which creates a new timer, instead of resetting the existing one
-		if !readDeadline.Stop() {
-			// Timer already expired, drain the channel
-			select {
-			case <-readDeadline.C:
-			default:
-			}
-		}
-		readDeadline.Reset(s.configuration.GetReadTimeout())
+		// Only time the wait for the backend: a slow client write is not silence.
+		silence.Reset(readTimeout)
+		err := s.processStreamData(resp, buffer, state, w, isStreaming, rc, func() { silence.Stop() }, rlog)
 
-		// Read and process data
-		if err := s.processStreamData(resp, buffer, state, w, isStreaming, rc, rlog); err != nil {
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return state.totalBytes, state.lastChunk, nil
+			}
+			// The timer closes the body, so a read that fails after it fired is
+			// reported as a stall. A chunk that lands as the timer fires is still
+			// written; the next read then hits the closed body and reports it. Only
+			// an EOF at that boundary (a genuine end of stream) stays a clean end.
+			if stalled.Load() {
+				return state.totalBytes, state.lastChunk, fmt.Errorf("AI backend stopped responding - no data received for %.1fs (backend may be overloaded)", readTimeout.Seconds())
 			}
 			rlog.Debug("read error during streaming", "error", err, "bytes_read", state.totalBytes)
 			return state.totalBytes, state.lastChunk, err
@@ -583,44 +366,63 @@ func (s *Service) GetStats(ctx context.Context) (ports.ProxyStats, error) {
 	return s.GetProxyStats(), nil
 }
 
-// UpdateConfig updates the proxy configuration
+// UpdateConfig updates the proxy configuration.
+// The swap is atomic so in-flight requests always read a complete, consistent
+// snapshot — never a partially-written config.
 func (s *Service) UpdateConfig(config ports.ProxyConfiguration) {
 	newConfig := &Configuration{}
 	newConfig.ProxyPrefix = config.GetProxyPrefix()
 	newConfig.ConnectionTimeout = config.GetConnectionTimeout()
 	newConfig.ConnectionKeepAlive = config.GetConnectionKeepAlive()
 	newConfig.ResponseTimeout = config.GetResponseTimeout()
+	// Getter-based defaults, same as every other field above. Overridden below
+	// with the raw (possibly zero) value when config is concretely an
+	// *olla.Configuration, so an unset field there resolves through Olla's own
+	// default instead of getting permanently stuck on whatever this generic
+	// getter defaulted to - the same class of bug factory.go's raw copy fixes
+	// for construction (F1). A foreign config type has no way to expose an
+	// undefaulted value, so it keeps using the getter here.
 	newConfig.ReadTimeout = config.GetReadTimeout()
 	newConfig.StreamBufferSize = config.GetStreamBufferSize()
 	newConfig.Profile = config.GetProxyProfile()
 
+	// Snapshot the current config once before deciding what to preserve.
+	// This single Load ensures the fallback branch reads a coherent value
+	// even if another UpdateConfig is racing concurrently.
+	current := s.configuration.Load()
+
 	// we try to get Olla-specific fields from incoming config if it's an *olla.Configuration
 	if ollaConfig, ok := config.(*Configuration); ok && ollaConfig != nil {
+		newConfig.ReadTimeout = ollaConfig.ReadTimeout
+		newConfig.StreamBufferSize = ollaConfig.StreamBufferSize
 		newConfig.MaxIdleConns = ollaConfig.MaxIdleConns
 		newConfig.IdleConnTimeout = ollaConfig.IdleConnTimeout
 		newConfig.MaxConnsPerHost = ollaConfig.MaxConnsPerHost
 		newConfig.MaxIdleConnsPerHost = ollaConfig.MaxIdleConnsPerHost
 		newConfig.ResponseHeaderTimeout = ollaConfig.ResponseHeaderTimeout
 		newConfig.TLSHandshakeTimeout = ollaConfig.TLSHandshakeTimeout
-	} else {
-		// fallback: preserve current Olla-specific settings for non-Olla configs
-		newConfig.MaxIdleConns = s.configuration.MaxIdleConns
-		newConfig.IdleConnTimeout = s.configuration.IdleConnTimeout
-		newConfig.MaxConnsPerHost = s.configuration.MaxConnsPerHost
-		newConfig.MaxIdleConnsPerHost = s.configuration.MaxIdleConnsPerHost
-		newConfig.ResponseHeaderTimeout = s.configuration.ResponseHeaderTimeout
-		newConfig.TLSHandshakeTimeout = s.configuration.TLSHandshakeTimeout
+	} else if current != nil {
+		// fallback: preserve current Olla-specific pool tunables for non-Olla
+		// configs. Guard against a nil current pointer - only reachable if
+		// UpdateConfig is called on a zero-value Service (e.g. in tests)
+		// before NewService stores the initial configuration.
+		newConfig.MaxIdleConns = current.MaxIdleConns
+		newConfig.IdleConnTimeout = current.IdleConnTimeout
+		newConfig.MaxConnsPerHost = current.MaxConnsPerHost
+		newConfig.MaxIdleConnsPerHost = current.MaxIdleConnsPerHost
+		newConfig.ResponseHeaderTimeout = current.ResponseHeaderTimeout
+		newConfig.TLSHandshakeTimeout = current.TLSHandshakeTimeout
 	}
 
-	// Update configuration atomically
-	s.configuration = newConfig
+	s.configuration.Store(newConfig)
 }
 
-// cleanupLoop periodically cleans up unused endpoint pools and circuit breakers
+// cleanupLoop periodically cleans up unused endpoint pools and circuit breakers.
 func (s *Service) cleanupLoop() {
+	// Function-level safety net in case something escapes the per-tick recover.
 	defer func() {
 		if r := recover(); r != nil {
-			s.Logger.Error("cleanupLoop panic recovered", "panic", r)
+			s.Logger.Error("cleanupLoop exited unexpectedly", "panic", r)
 		}
 	}()
 
@@ -629,7 +431,17 @@ func (s *Service) cleanupLoop() {
 		case <-s.cleanupStop:
 			return
 		case <-s.cleanupTicker.C:
-			s.cleanupUnusedResources()
+			// Wrap per-tick work so a panic in cleanupUnusedResources does not
+			// kill the goroutine — the loop continues and cleans up next tick.
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						s.Logger.Error("cleanupLoop tick panic recovered, loop continues",
+							"panic", r)
+					}
+				}()
+				s.cleanupUnusedResources()
+			}()
 		}
 	}
 }
@@ -662,9 +474,8 @@ func (s *Service) cleanupUnusedResources() {
 	s.circuitBreakers.Range(func(endpoint string, cb *circuitBreaker) bool {
 		if !endpointExists[endpoint] {
 			// Also check if circuit breaker is closed and hasn't failed recently
-			state := atomic.LoadInt64(&cb.state)
-			lastFailure := atomic.LoadInt64(&cb.lastFailure)
-			if state == 0 && (lastFailure == 0 || now-lastFailure > staleThreshold) {
+			lastFailure := cb.LastFailureNanos()
+			if !cb.Tripped() && (lastFailure == 0 || now-lastFailure > staleThreshold) {
 				s.circuitBreakers.Delete(endpoint)
 				cbRemoved++
 			}
@@ -700,9 +511,6 @@ func (s *Service) Cleanup() {
 		s.circuitBreakers.Clear()
 
 		s.BaseProxyComponents.Shutdown()
-
-		// force GC to clean up
-		runtime.GC()
 
 		s.Logger.Debug("Olla proxy service cleaned up")
 	})

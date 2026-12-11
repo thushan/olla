@@ -46,8 +46,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Proxy.LoadBalancer != DefaultLoadBalancer {
 		t.Errorf("Expected load balancer '%s', got %s", DefaultLoadBalancer, cfg.Proxy.LoadBalancer)
 	}
-	if cfg.Proxy.MaxRetries != 3 {
-		t.Errorf("Expected max retries 3, got %d", cfg.Proxy.MaxRetries)
+	if want := (RetryConfig{Enabled: true, NonIdempotent: true}); cfg.Proxy.Retry != want {
+		t.Errorf("Expected default retry policy %+v, got %+v", want, cfg.Proxy.Retry)
 	}
 
 	// Test engineering defaults
@@ -83,15 +83,8 @@ func TestLoadConfig_WithEnvironmentVariables(t *testing.T) {
 
 	// Set env vars
 	for key, value := range testEnvVars {
-		os.Setenv(key, value)
+		t.Setenv(key, value)
 	}
-
-	// Clean up after test
-	defer func() {
-		for key := range testEnvVars {
-			os.Unsetenv(key)
-		}
-	}()
 
 	cfg, err := Load()
 	if err != nil {
@@ -148,7 +141,7 @@ func TestConfigValidation(t *testing.T) {
 						Name:           "test",
 						URL:            "http://localhost:11434",
 						Type:           "ollama",
-						Priority:       ptrInt(100),
+						Priority:       new(100),
 						HealthCheckURL: "/health",
 						ModelURL:       "/api/tags",
 						CheckInterval:  5 * time.Second,
@@ -246,8 +239,7 @@ func TestEnvironmentVariableParsing(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.envVar, func(t *testing.T) {
-			os.Setenv(tc.envVar, tc.envValue)
-			defer os.Unsetenv(tc.envVar)
+			t.Setenv(tc.envVar, tc.envValue)
 
 			cfg, err := Load()
 			if err != nil {
@@ -332,15 +324,8 @@ func TestLoadConfig_WithRequestLimits(t *testing.T) {
 
 	// Set env vars
 	for key, value := range testEnvVars {
-		os.Setenv(key, value)
+		t.Setenv(key, value)
 	}
-
-	// Clean up after test
-	defer func() {
-		for key := range testEnvVars {
-			os.Unsetenv(key)
-		}
-	}()
 
 	cfg, err := Load()
 	if err != nil {
@@ -371,15 +356,8 @@ func TestLoadConfig_WithRateLimits(t *testing.T) {
 
 	// Set env vars
 	for key, value := range testEnvVars {
-		os.Setenv(key, value)
+		t.Setenv(key, value)
 	}
-
-	// Clean up after test
-	defer func() {
-		for key := range testEnvVars {
-			os.Unsetenv(key)
-		}
-	}()
 
 	cfg, err := Load()
 	if err != nil {
@@ -442,14 +420,8 @@ func TestLoadConfig_WithTrustedProxyCIDRs(t *testing.T) {
 	}
 
 	for key, value := range testEnvVars {
-		os.Setenv(key, value)
+		t.Setenv(key, value)
 	}
-
-	defer func() {
-		for key := range testEnvVars {
-			os.Unsetenv(key)
-		}
-	}()
 
 	cfg, err := Load()
 	if err != nil {
@@ -593,15 +565,8 @@ func TestLoadConfig_WithTranslatorConfig(t *testing.T) {
 
 	// Set env vars
 	for key, value := range testEnvVars {
-		os.Setenv(key, value)
+		t.Setenv(key, value)
 	}
-
-	// Clean up after test
-	defer func() {
-		for key := range testEnvVars {
-			os.Unsetenv(key)
-		}
-	}()
 
 	cfg, err := Load()
 	if err != nil {
@@ -634,8 +599,7 @@ func TestLoadConfig_WithPassthroughEnabledEnvVar(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			os.Setenv("OLLA_TRANSLATORS_ANTHROPIC_PASSTHROUGH_ENABLED", tc.envValue)
-			defer os.Unsetenv("OLLA_TRANSLATORS_ANTHROPIC_PASSTHROUGH_ENABLED")
+			t.Setenv("OLLA_TRANSLATORS_ANTHROPIC_PASSTHROUGH_ENABLED", tc.envValue)
 
 			cfg, err := Load()
 			if err != nil {
@@ -1177,6 +1141,11 @@ func TestConfigValidate_ModelDiscoveryEnabled(t *testing.T) {
 			modify:      func(md *ModelDiscoveryConfig) { md.Timeout = 0 },
 			errContains: "timeout",
 		},
+		{
+			name:        "negative retry_backoff",
+			modify:      func(md *ModelDiscoveryConfig) { md.RetryBackoff = -time.Second },
+			errContains: "retry_backoff",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1404,13 +1373,8 @@ func TestCorsConfig_EnvOverrides(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			for k, v := range tc.envVars {
-				os.Setenv(k, v)
+				t.Setenv(k, v)
 			}
-			defer func() {
-				for k := range tc.envVars {
-					os.Unsetenv(k)
-				}
-			}()
 
 			cfg, err := Load()
 			if err != nil {
@@ -1605,8 +1569,7 @@ func TestEnvOverrides_NewTunables(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.envVar, func(t *testing.T) {
-			os.Setenv(tc.envVar, tc.value)
-			defer os.Unsetenv(tc.envVar)
+			t.Setenv(tc.envVar, tc.value)
 
 			cfg, err := Load()
 			if err != nil {
@@ -1617,5 +1580,23 @@ func TestEnvOverrides_NewTunables(t *testing.T) {
 				t.Errorf("%s=%s was not applied: got %+v", tc.envVar, tc.value, cfg.Proxy)
 			}
 		})
+	}
+}
+
+// TestEnvOverride_ModelUnifierEnabled is the regression test for
+// OLLA_MODEL_UNIFIER_ENABLED: it must flip the live ModelRegistry.EnableUnifier
+// toggle. It used to also write into a dead Unification.Enabled field, which
+// was deleted, but the env var itself - the only way to set this toggle
+// without editing config.yaml (e.g. container deployments) - must keep working.
+func TestEnvOverride_ModelUnifierEnabled(t *testing.T) {
+	t.Setenv("OLLA_MODEL_UNIFIER_ENABLED", "false")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if cfg.ModelRegistry.EnableUnifier {
+		t.Error("OLLA_MODEL_UNIFIER_ENABLED=false did not flip ModelRegistry.EnableUnifier")
 	}
 }

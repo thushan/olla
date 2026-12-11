@@ -149,7 +149,7 @@ func TestBaseConverter_FindProviderEndpoint(t *testing.T) {
 func TestBaseConverter_ExtractMetadata(t *testing.T) {
 	base := NewBaseConverter("test")
 
-	metadata := map[string]interface{}{
+	metadata := map[string]any{
 		"string_val": "test",
 		"int_val":    42,
 		"float_val":  42.5,
@@ -204,7 +204,7 @@ func TestConversionHelper(t *testing.T) {
 			},
 			DiskSize: 35000000000, // Different from endpoint
 			LastSeen: now,
-			Metadata: map[string]interface{}{
+			Metadata: map[string]any{
 				"digest": "sha256:abc123",
 				"type":   "chat",
 			},
@@ -275,7 +275,7 @@ func TestBaseConverter_DetermineModelType(t *testing.T) {
 		{
 			name: "from metadata type",
 			model: &domain.UnifiedModel{
-				Metadata: map[string]interface{}{
+				Metadata: map[string]any{
 					"type": "chat",
 				},
 			},
@@ -307,6 +307,22 @@ func TestBaseConverter_DetermineModelType(t *testing.T) {
 			want:        "embeddings",
 		},
 		{
+			name: "rerank capability types a reranker whose backend reports no kind",
+			model: &domain.UnifiedModel{
+				Capabilities: []string{"rerank"},
+			},
+			defaultType: "llm",
+			want:        "reranker",
+		},
+		{
+			name: "classification capability types a classifier",
+			model: &domain.UnifiedModel{
+				Capabilities: []string{"classification"},
+			},
+			defaultType: "llm",
+			want:        "classifier",
+		},
+		{
 			name:        "uses default",
 			model:       &domain.UnifiedModel{},
 			defaultType: "llm",
@@ -315,7 +331,7 @@ func TestBaseConverter_DetermineModelType(t *testing.T) {
 		{
 			name: "metadata takes precedence over capabilities",
 			model: &domain.UnifiedModel{
-				Metadata: map[string]interface{}{
+				Metadata: map[string]any{
 					"type": "custom",
 				},
 				Capabilities: []string{"vision"},
@@ -323,12 +339,64 @@ func TestBaseConverter_DetermineModelType(t *testing.T) {
 			defaultType: "llm",
 			want:        "custom",
 		},
+		{
+			name: "specific model_type beats the generic model marker",
+			model: &domain.UnifiedModel{
+				Metadata: map[string]any{
+					"type":       "model",
+					"model_type": "embeddings",
+				},
+			},
+			defaultType: "llm",
+			want:        "embeddings",
+		},
+		{
+			name: "generic model marker alone falls through to capabilities",
+			model: &domain.UnifiedModel{
+				Metadata:     map[string]any{"type": "model"},
+				Capabilities: []string{"vision", "chat"},
+			},
+			defaultType: "llm",
+			want:        "vlm",
+		},
+		{
+			name: "reranker kind is reported as itself",
+			model: &domain.UnifiedModel{
+				Metadata: map[string]any{"type": "reranker", "model_type": "reranker"},
+			},
+			defaultType: "llm",
+			want:        "reranker",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := base.DetermineModelType(tt.model, tt.defaultType)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestModelKind(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		model *domain.UnifiedModel
+		want  string
+	}{
+		{"reported kind wins", &domain.UnifiedModel{Metadata: map[string]any{"model_type": "reranker"}, Capabilities: []string{"rerank"}}, "reranker"},
+		{"generic model marker is not a kind", &domain.UnifiedModel{Metadata: map[string]any{"type": "model"}, Capabilities: []string{"text-generation"}}, "llm"},
+		{"text generation alone is an llm", &domain.UnifiedModel{Capabilities: []string{"text-generation"}}, "llm"},
+		{"chat alone is an llm", &domain.UnifiedModel{Capabilities: []string{"chat"}}, "llm"},
+		{"vision capability is a vlm", &domain.UnifiedModel{Capabilities: []string{"text-generation", "vision"}}, "vlm"},
+		{"embeddings capability is an embedder", &domain.UnifiedModel{Capabilities: []string{"embeddings"}}, "embeddings"},
+		{"nothing to go on reports no kind", &domain.UnifiedModel{}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, ModelKind(tt.model))
 		})
 	}
 }

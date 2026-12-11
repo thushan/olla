@@ -12,18 +12,28 @@ const (
 	ProviderTypeVLLM         = "vllm"
 	ProviderTypeVLLMMLX      = "vllm-mlx"
 	ProviderTypeDockerMR     = "docker-model-runner"
+	ProviderTypeOMLX         = "omlx"
+	ProviderTypeRapidMLX     = "rapid-mlx"
+
+	// Text Embeddings Inference (Hugging Face TEI) serves embedding, classifier
+	// and reranker models, one per instance, and discovers its model from /info
+	// rather than an OpenAI-style model list.
+	ProviderTypeTextEmbeddingsInference = "text-embeddings-inference"
 
 	// Provider display names
-	ProviderDisplayOllama   = "Ollama"
-	ProviderDisplayLemonade = "Lemonade"
-	ProviderDisplayLlamaCpp = "llama.cpp"
-	ProviderDisplayLMStudio = "LM Studio"
-	ProviderDisplayOpenAI   = "OpenAI"
-	ProviderDisplayLMDeploy = "LMDeploy"
-	ProviderDisplaySGLang   = "SGLang"
-	ProviderDisplayVLLM     = "vLLM"
-	ProviderDisplayVLLMMLX  = "vLLM-MLX"
-	ProviderDisplayDockerMR = "Docker Model Runner"
+	ProviderDisplayOllama                  = "Ollama"
+	ProviderDisplayLemonade                = "Lemonade"
+	ProviderDisplayLlamaCpp                = "llama.cpp"
+	ProviderDisplayLMStudio                = "LM Studio"
+	ProviderDisplayOpenAI                  = "OpenAI"
+	ProviderDisplayLMDeploy                = "LMDeploy"
+	ProviderDisplaySGLang                  = "SGLang"
+	ProviderDisplayVLLM                    = "vLLM"
+	ProviderDisplayVLLMMLX                 = "vLLM-MLX"
+	ProviderDisplayDockerMR                = "Docker Model Runner"
+	ProviderDisplayOMLX                    = "oMLX"
+	ProviderDisplayRapidMLX                = "Rapid-MLX"
+	ProviderDisplayTextEmbeddingsInference = "Text Embeddings Inference"
 
 	// Common provider prefixes
 	// llama.cpp provider prefixes
@@ -38,4 +48,11 @@ const (
 	ProviderPrefixVLLMMLX2 = "vllmmlx"
 	// Docker Model Runner provider prefix
 	ProviderPrefixDockerMR = "dmr"
+	// oMLX provider prefix
+	ProviderPrefixOMLX = "omlx"
+	// Rapid-MLX provider prefix
+	ProviderPrefixRapidMLX = "rapid-mlx"
+	// Text Embeddings Inference provider prefixes
+	ProviderPrefixTextEmbeddingsInference1 = "text-embeddings-inference"
+	ProviderPrefixTextEmbeddingsInference2 = "tei"
 )

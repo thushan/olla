@@ -1,7 +1,6 @@
 package balancer
 
 import (
-	"context"
 	"fmt"
 	"net/url"
 	"sync"
@@ -31,7 +30,7 @@ func TestNewLeastConnectionsSelector(t *testing.T) {
 
 func TestLeastConnectionsSelector_Select_NoEndpoints(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoint, err := selector.Select(ctx, []*domain.Endpoint{})
 	if err == nil {
@@ -44,7 +43,7 @@ func TestLeastConnectionsSelector_Select_NoEndpoints(t *testing.T) {
 
 func TestLeastConnectionsSelector_Select_NoRoutableEndpoints(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Create endpoints with non-routable statuses
 	endpoints := []*domain.Endpoint{
@@ -64,7 +63,7 @@ func TestLeastConnectionsSelector_Select_NoRoutableEndpoints(t *testing.T) {
 
 func TestLeastConnectionsSelector_Select_SingleEndpoint(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoints := []*domain.Endpoint{
 		createTestEndpoint("endpoint-1", 11434, domain.StatusHealthy),
@@ -84,7 +83,7 @@ func TestLeastConnectionsSelector_Select_SingleEndpoint(t *testing.T) {
 
 func TestLeastConnectionsSelector_Select_MultipleEndpoints(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoints := []*domain.Endpoint{
 		createTestEndpoint("endpoint-1", 11434, domain.StatusHealthy),
@@ -120,7 +119,7 @@ func TestLeastConnectionsSelector_Select_MultipleEndpoints(t *testing.T) {
 
 func TestLeastConnectionsSelector_Select_OnlyRoutableEndpoints(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoints := []*domain.Endpoint{
 		createTestEndpoint("offline", 11434, domain.StatusOffline),
@@ -174,7 +173,7 @@ func TestLeastConnectionsSelector_Select_OnlyRoutableEndpoints(t *testing.T) {
 
 func TestLeastConnectionsSelector_ConnectionTracking(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoint := createTestEndpoint("test", 11434, domain.StatusHealthy)
 
@@ -226,7 +225,7 @@ func TestLeastConnectionsSelector_DecrementBelowZero(t *testing.T) {
 	}
 
 	selector.IncrementConnections(endpoints[1])
-	selected, _ := selector.Select(context.Background(), endpoints)
+	selected, _ := selector.Select(t.Context(), endpoints)
 
 	// First endpoint should be selected (0 connections vs 1)
 	if selected.Name != "test" {
@@ -236,7 +235,7 @@ func TestLeastConnectionsSelector_DecrementBelowZero(t *testing.T) {
 
 func TestLeastConnectionsSelector_ConcurrentAccess(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoints := []*domain.Endpoint{
 		createTestEndpoint("endpoint-1", 11434, domain.StatusHealthy),
@@ -249,16 +248,14 @@ func TestLeastConnectionsSelector_ConcurrentAccess(t *testing.T) {
 
 	// Concurrent selections
 	for range 20 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 10 {
 				_, err := selector.Select(ctx, endpoints)
 				if err != nil {
 					errors <- err
 				}
 			}
-		}()
+		})
 	}
 
 	// Concurrent connection tracking
@@ -285,7 +282,7 @@ func TestLeastConnectionsSelector_ConcurrentAccess(t *testing.T) {
 
 func TestLeastConnectionsSelector_LoadBalancing(t *testing.T) {
 	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	endpoints := []*domain.Endpoint{
 		createTestEndpoint("endpoint-1", 11434, domain.StatusHealthy),
@@ -360,7 +357,7 @@ func TestLeastConnectionsSelector_DifferentURLFormats(t *testing.T) {
 
 			// Verify it works by selecting
 			endpoints := []*domain.Endpoint{endpoint}
-			selected, err := selector.Select(context.Background(), endpoints)
+			selected, err := selector.Select(t.Context(), endpoints)
 			if err != nil {
 				t.Errorf("Selection failed for URL %s: %v", tc.url, err)
 			}
@@ -368,6 +365,120 @@ func TestLeastConnectionsSelector_DifferentURLFormats(t *testing.T) {
 				t.Errorf("Wrong endpoint selected for URL %s", tc.url)
 			}
 		})
+	}
+}
+
+// TestLeastConnectionsSelector_Select_UnknownEndpointCountsAsZero pins the
+// core selection contract directly: an endpoint the stats collector has never
+// seen (no Increment/Decrement calls) must be treated as having zero
+// connections, not skipped or errored, so a freshly-registered endpoint is
+// immediately eligible to receive traffic ahead of busier ones.
+func TestLeastConnectionsSelector_Select_UnknownEndpointCountsAsZero(t *testing.T) {
+	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
+	ctx := t.Context()
+
+	busy := createTestEndpoint("busy", 11434, domain.StatusHealthy)
+	unknown := createTestEndpoint("unknown", 11435, domain.StatusHealthy)
+
+	selector.IncrementConnections(busy)
+
+	selected, err := selector.Select(ctx, []*domain.Endpoint{busy, unknown})
+	if err != nil {
+		t.Fatalf("Select failed: %v", err)
+	}
+	if selected.Name != "unknown" {
+		t.Errorf("Expected the never-tracked endpoint (0 connections) to be picked over one with 1, got %s", selected.Name)
+	}
+}
+
+// TestLeastConnectionsSelector_Select_PicksFewestAmongMany pins the selection
+// contract across more than two candidates with distinct, non-adjacent
+// connection counts to guard against an off-by-one in the min-tracking loop.
+func TestLeastConnectionsSelector_Select_PicksFewestAmongMany(t *testing.T) {
+	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
+	ctx := t.Context()
+
+	endpoints := []*domain.Endpoint{
+		createTestEndpoint("five", 11434, domain.StatusHealthy),
+		createTestEndpoint("one", 11435, domain.StatusHealthy),
+		createTestEndpoint("three", 11436, domain.StatusHealthy),
+	}
+
+	for range 5 {
+		selector.IncrementConnections(endpoints[0])
+	}
+	selector.IncrementConnections(endpoints[1])
+	for range 3 {
+		selector.IncrementConnections(endpoints[2])
+	}
+
+	selected, err := selector.Select(ctx, endpoints)
+	if err != nil {
+		t.Fatalf("Select failed: %v", err)
+	}
+	if selected.Name != "one" {
+		t.Errorf("Expected 'one' (1 connection, the fewest), got %s", selected.Name)
+	}
+}
+
+// TestLeastConnectionsSelector_Select_TiedEndpointsAlternate pins the fix for
+// the campaign-found starvation bug: a strict less-than comparison over the
+// registration-ordered slice always kept the first tied candidate, so a
+// recovered endpoint tied at the same connection count as an already-healthy
+// one never got picked under sequential traffic. Ten sequential selects at a
+// permanent tie must alternate between both endpoints via the rotating
+// cursor, not pin to one.
+func TestLeastConnectionsSelector_Select_TiedEndpointsAlternate(t *testing.T) {
+	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
+	ctx := t.Context()
+
+	endpoints := []*domain.Endpoint{
+		createTestEndpoint("recovered", 11434, domain.StatusHealthy),
+		createTestEndpoint("incumbent", 11435, domain.StatusHealthy),
+	}
+
+	counts := make(map[string]int)
+	for range 10 {
+		selected, err := selector.Select(ctx, endpoints)
+		if err != nil {
+			t.Fatalf("Select failed: %v", err)
+		}
+		counts[selected.Name]++
+	}
+
+	if counts["recovered"] == 0 {
+		t.Error("recovered endpoint was never selected across 10 ties - starvation bug regressed")
+	}
+	if counts["incumbent"] == 0 {
+		t.Error("incumbent endpoint was never selected across 10 ties")
+	}
+	if counts["recovered"] != 5 || counts["incumbent"] != 5 {
+		t.Errorf("expected an even 5/5 alternation over 10 sequential ties, got %v", counts)
+	}
+}
+
+// TestLeastConnectionsSelector_Select_UnequalCountsIgnoreCursor confirms the
+// rotating tie-break only applies when candidates are genuinely tied - an
+// endpoint with strictly fewer connections must always win regardless of
+// cursor position.
+func TestLeastConnectionsSelector_Select_UnequalCountsIgnoreCursor(t *testing.T) {
+	selector := NewLeastConnectionsSelector(NewTestStatsCollector())
+	ctx := t.Context()
+
+	endpoints := []*domain.Endpoint{
+		createTestEndpoint("busy", 11434, domain.StatusHealthy),
+		createTestEndpoint("quiet", 11435, domain.StatusHealthy),
+	}
+	selector.IncrementConnections(endpoints[0])
+
+	for i := range 5 {
+		selected, err := selector.Select(ctx, endpoints)
+		if err != nil {
+			t.Fatalf("Select failed: %v", err)
+		}
+		if selected.Name != "quiet" {
+			t.Errorf("iteration %d: expected 'quiet' (fewer connections) regardless of cursor, got %s", i, selected.Name)
+		}
 	}
 }
 

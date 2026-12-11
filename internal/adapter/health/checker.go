@@ -1,17 +1,18 @@
 package health
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pterm/pterm"
+	"github.com/thushan/olla/internal/adapter/factory"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/logger"
 )
@@ -19,7 +20,6 @@ import (
 const (
 	DefaultConcurrentChecks        = 5
 	DefaultHealthCheckInterval     = 30 * time.Second
-	LogThrottleInterval            = 2 * time.Minute
 	DefaultRecoveryCallbackTimeout = 10 * time.Second
 )
 
@@ -63,22 +63,18 @@ func (c *HTTPHealthChecker) SetUnhealthyCallback(callback UnhealthyCallback) {
 
 func NewHTTPHealthCheckerWithDefaults(repository domain.EndpointRepository, logger logger.StyledLogger) *HTTPHealthChecker {
 	// We want to enable connection pooling and reuse with some sane defaults
-	client := &http.Client{
-		Timeout: DefaultHealthCheckerTimeout,
-		Transport: &http.Transport{
-			MaxIdleConns:        10,
-			MaxIdleConnsPerHost: 2,
-			IdleConnTimeout:     30 * time.Second,
-			DisableKeepAlives:   false,
-			// Per-probe timeouts are already enforced by the CheckTimeout context in
-			// performSingleCheck; this header timeout is a backstop against backends
-			// that accept the TCP connection but then never send a response header.
-			ResponseHeaderTimeout: DefaultHealthCheckerResponseHeaderTimeout,
-			// No proxy: health probes now carry auth credentials (Authorization / API key
-			// headers injected by the endpoint auth config). Routing them through an
-			// environment proxy risks leaking those credentials to a third party.
-		},
-	}
+	// Probes carry the endpoint's auth headers, so the client comes from the shared
+	// backend constructor: no environment proxy and no cross-origin redirects.
+	// Per-probe timeouts are already enforced by the CheckTimeout context in
+	// performSingleCheck; the header timeout is a backstop against backends that
+	// accept the TCP connection but then never send a response header.
+	client := factory.NewBackendHTTPClient(factory.BackendClientOptions{
+		Timeout:               DefaultHealthCheckerTimeout,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: DefaultHealthCheckerResponseHeaderTimeout,
+	})
 	return NewHTTPHealthChecker(repository, logger, client)
 }
 
@@ -128,14 +124,15 @@ func (c *HTTPHealthChecker) StopChecking(ctx context.Context) error {
 }
 
 func (c *HTTPHealthChecker) healthCheckLoop(ctx context.Context) {
+	// Function-level safety net: if something truly unrecoverable escapes the
+	// per-tick inner recover, mark isRunning false so StartChecking can restart.
 	defer func() {
 		if c.ticker != nil {
 			c.ticker.Stop()
 		}
-		// Panic recovery for health check loop
 		if r := recover(); r != nil {
-			c.logger.Error("Health check loop panic recovered", "panic", r)
-			// Could restart the loop here if needed
+			c.logger.Error("Health check loop exited unexpectedly", "panic", r)
+			c.isRunning.Store(false)
 		}
 	}()
 
@@ -148,10 +145,23 @@ func (c *HTTPHealthChecker) healthCheckLoop(ctx context.Context) {
 			c.logger.Debug("Health check loop stopping due to stop signal")
 			return
 		case <-c.ticker.C:
-			// Use a separate context for health checks to avoid cancelling mid-check
-			checkCtx, cancel := context.WithTimeout(context.Background(), DefaultHealthCheckInterval/2)
-			c.performHealthChecks(checkCtx)
-			cancel()
+			// Wrap per-tick work in its own recover so a panic in
+			// performHealthChecks does not kill the goroutine - the loop
+			// continues and the next tick fires normally.
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						c.logger.Error("Health check tick panic recovered, loop continues",
+							"panic", r)
+					}
+				}()
+				// Derive from the loop's own context so in-flight checks are
+				// cancelled when the checker shuts down, rather than running
+				// to their full timeout against an already-stopped service.
+				checkCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckInterval/2)
+				defer cancel()
+				c.performHealthChecks(checkCtx)
+			}()
 		}
 	}
 }
@@ -305,7 +315,7 @@ func (c *HTTPHealthChecker) checkEndpoint(ctx context.Context, endpoint *domain.
 
 	// Trigger unhealthy callback only when an endpoint becomes non-routable from a
 	// routable state. Busy and Warming are still routable, so a Healthy→Busy transition
-	// must not evict sticky sessions — that would defeat KV-cache affinity entirely.
+	// must not evict sticky sessions - that would defeat KV-cache affinity entirely.
 	// Unknown→Unhealthy is intentionally excluded: nothing could have been pinned to an
 	// endpoint that was never routable, so there is nothing to purge.
 	if statusChanged && !newStatus.IsRoutable() && oldStatus.IsRoutable() {
@@ -341,22 +351,21 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 
 		case oldStatus == domain.StatusUnknown:
 			// Initial discovery of unhealthy endpoint
-			detailedArgs := make([]interface{}, 0, 8)
+			detailedArgs := make([]any, 0, 8)
 			detailedArgs = append(detailedArgs,
 				"endpoint_url", endpoint.GetURLString(),
 				"status_code", result.StatusCode,
 				"error_type", result.ErrorType,
 			)
 			if checkErr != nil {
-				var healthCheckErr *domain.HealthCheckError
-				if errors.As(checkErr, &healthCheckErr) {
+				if healthCheckErr, ok := errors.AsType[*domain.HealthCheckError](checkErr); ok {
 					detailedArgs = append(detailedArgs, "check_error", healthCheckErr.Error())
 				} else {
 					detailedArgs = append(detailedArgs, "check_error", checkErr.Error())
 				}
 			}
 			c.logger.WarnWithContext("Endpoint discovered offline:", endpoint.Name, logger.LogContext{
-				UserArgs: []interface{}{
+				UserArgs: []any{
 					"status", newStatus.String(),
 					"latency", result.Latency,
 					"next_check_in", nextInterval,
@@ -374,22 +383,21 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 
 		default:
 			// Status changed to unhealthy
-			detailedArgs := make([]interface{}, 0, 8)
+			detailedArgs := make([]any, 0, 8)
 			detailedArgs = append(detailedArgs,
 				"endpoint_url", endpoint.GetURLString(),
 				"status_code", result.StatusCode,
 				"error_type", result.ErrorType,
 			)
 			if checkErr != nil {
-				var healthCheckErr *domain.HealthCheckError
-				if errors.As(checkErr, &healthCheckErr) {
+				if healthCheckErr, ok := errors.AsType[*domain.HealthCheckError](checkErr); ok {
 					detailedArgs = append(detailedArgs, "check_error", healthCheckErr.Error())
 				} else {
 					detailedArgs = append(detailedArgs, "check_error", checkErr.Error())
 				}
 			}
 			c.logger.WarnWithContext("Endpoint status changed:", endpoint.Name, logger.LogContext{
-				UserArgs: []interface{}{
+				UserArgs: []any{
 					"status", newStatus.String(),
 					"was", oldStatus.String(),
 					"consecutive_failures", endpoint.ConsecutiveFailures + 1,
@@ -403,21 +411,20 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 	case checkErr != nil && endpoint.ConsecutiveFailures > 0 && endpoint.ConsecutiveFailures%5 == 0:
 		// Log ongoing issues every 5th consecutive failure instead of time-based throttling
 		// Pre-allocate with capacity for all fields including error
-		detailedArgs := make([]interface{}, 0, 8)
+		detailedArgs := make([]any, 0, 8)
 		detailedArgs = append(detailedArgs,
 			"endpoint_url", endpoint.GetURLString(),
 			"status_code", result.StatusCode,
 			"error_type", result.ErrorType,
 		)
-		var healthCheckErr *domain.HealthCheckError
-		if errors.As(checkErr, &healthCheckErr) {
+		if healthCheckErr, ok := errors.AsType[*domain.HealthCheckError](checkErr); ok {
 			detailedArgs = append(detailedArgs, "check_error", healthCheckErr.Error())
 		} else {
 			detailedArgs = append(detailedArgs, "check_error", checkErr.Error())
 		}
 
 		c.logger.WarnWithContext("Endpoint still having issues:", endpoint.Name, logger.LogContext{
-			UserArgs: []interface{}{
+			UserArgs: []any{
 				"status", newStatus.String(),
 				"consecutive_failures", endpoint.ConsecutiveFailures + 1,
 				"next_check_in", nextInterval,
@@ -427,16 +434,16 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 	}
 }
 
-func (c *HTTPHealthChecker) GetSchedulerStats() map[string]interface{} {
+func (c *HTTPHealthChecker) GetSchedulerStats() map[string]any {
 	running := c.isRunning.Load()
 
 	if !running {
-		return map[string]interface{}{
+		return map[string]any{
 			"isRunning": false,
 		}
 	}
 
-	return map[string]interface{}{
+	return map[string]any{
 		"isRunning":      running,
 		"check_interval": DefaultHealthCheckInterval.String(),
 	}
@@ -516,8 +523,8 @@ func (c *HTTPHealthChecker) logEndpointsTable(endpoints []*domain.Endpoint) {
 		})
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].priority > entries[j].priority
+	slices.SortFunc(entries, func(a, b endpointEntry) int {
+		return cmp.Compare(b.priority, a.priority)
 	})
 
 	// Build table

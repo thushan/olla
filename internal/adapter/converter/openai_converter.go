@@ -37,7 +37,7 @@ func (c *OpenAIConverter) GetFormatName() string {
 	return "openai"
 }
 
-func (c *OpenAIConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (interface{}, error) {
+func (c *OpenAIConverter) ConvertToFormat(models []*domain.UnifiedModel, filters ports.ModelFilters) (any, error) {
 	filtered := filterModels(models, filters)
 
 	data := make([]OpenAIModelData, 0, len(filtered))
@@ -46,7 +46,7 @@ func (c *OpenAIConverter) ConvertToFormat(models []*domain.UnifiedModel, filters
 	}
 
 	return OpenAIModelResponse{
-		Object: "list",
+		Object: objectList,
 		Data:   data,
 	}, nil
 }
@@ -62,7 +62,7 @@ func (c *OpenAIConverter) convertModel(model *domain.UnifiedModel) OpenAIModelDa
 
 	return OpenAIModelData{
 		ID:      modelID,
-		Object:  "model",
+		Object:  objectModel,
 		Created: time.Now().Unix(),
 		OwnedBy: "olla",
 	}

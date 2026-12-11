@@ -38,6 +38,8 @@ func getParserForFormat(format string) ModelResponseParser {
 		return &openAIParser{}
 	case constants.ProviderTypeDockerMR:
 		return &dockerModelRunnerParser{}
+	case constants.ProviderTypeTextEmbeddingsInference:
+		return &textEmbeddingInferenceParser{}
 	default:
 		// openai format is the de facto standard
 		return &openAIParser{}
@@ -77,7 +79,7 @@ func (p *ollamaParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 			modelInfo.Description = *ollamaModel.Description
 		}
 
-		if ollamaModel.Details != nil || ollamaModel.Digest != nil || ollamaModel.ModifiedAt != nil {
+		if ollamaModel.Details != nil || ollamaModel.Digest != nil || ollamaModel.ModifiedAt != nil || len(ollamaModel.Capabilities) > 0 {
 			modelInfo.Details = createOllamaModelDetails(ollamaModel)
 		}
 
@@ -89,6 +91,26 @@ func (p *ollamaParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 
 func createOllamaModelDetails(ollamaModel OllamaModel) *domain.ModelDetails {
 	details := &domain.ModelDetails{}
+
+	// Newer Ollama releases report what a model can do. The kind is single-valued, so a model
+	// that lists vision is a vlm (it still generates text, so it keeps text-generation)
+	// and an embedding-only model is embeddings. A hybrid embedding+completion model
+	// stays untyped and keeps text-generation unless it also lists vision. Vision and
+	// tools are also declared as capabilities so they do not depend on the
+	// type_capabilities config; tools maps to function_calling, the tag
+	// extractRequiredCapabilities asks for. This replaces the earlier decision to leave
+	// both unmapped: model-less vision and tool requests are now steered to hosts whose
+	// models declare them, as they already were for backends that tag vision by name.
+	// Older Ollama reports nothing and stays untyped.
+	kind := ollamaModelKind(ollamaModel.Capabilities)
+	if kind != "" {
+		details.Type = &kind
+	}
+	// An embedder generates nothing, so a vision or tools entry beside "embedding" is not
+	// something a chat request should be steered by.
+	if kind != "embeddings" {
+		details.Capabilities = ollamaDeclaredCapabilities(ollamaModel.Capabilities)
+	}
 
 	if ollamaModel.Digest != nil {
 		details.Digest = ollamaModel.Digest
@@ -121,6 +143,44 @@ func createOllamaModelDetails(ollamaModel OllamaModel) *domain.ModelDetails {
 		}
 	}
 	return details
+}
+
+// ollamaModelKind maps Ollama's capabilities onto a model kind, or "" when they
+// say nothing the kind vocabulary can hold.
+func ollamaModelKind(capabilities []string) string {
+	var embedding, completion, vision bool
+	for _, c := range capabilities {
+		switch c {
+		case "embedding":
+			embedding = true
+		case "completion":
+			completion = true
+		case "vision":
+			vision = true
+		}
+	}
+	switch {
+	case embedding && !completion:
+		return "embeddings"
+	case vision:
+		return "vlm"
+	}
+	return ""
+}
+
+// ollamaDeclaredCapabilities returns the Ollama capabilities that have an Olla
+// counterpart, in Olla's vocabulary: vision, and tools as function_calling.
+func ollamaDeclaredCapabilities(capabilities []string) []string {
+	var declared []string
+	for _, c := range capabilities {
+		switch c {
+		case "vision":
+			declared = append(declared, "vision")
+		case "tools":
+			declared = append(declared, "function_calling")
+		}
+	}
+	return declared
 }
 
 type lmStudioParser struct{}
@@ -227,13 +287,32 @@ func (p *openAIParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 			LastSeen: now,
 		}
 
-		// openai is stingy with metadata
-		if (model.Created != nil && *model.Created > 0) || model.OwnedBy != nil {
+		// openai is stingy with metadata, but some compatible backends (e.g. oMLX)
+		// include max_model_len which is worth surfacing
+		// Rapid-MLX reports context_window; keep max_model_len precedence for
+		// servers that provide both fields.
+		contextLength := model.MaxModelLen
+		if contextLength == nil || *contextLength <= 0 {
+			contextLength = model.ContextWindow
+		}
+		hasDetails := (model.Created != nil && *model.Created > 0) ||
+			model.OwnedBy != nil ||
+			(contextLength != nil && *contextLength > 0)
+
+		if hasDetails {
 			details := &domain.ModelDetails{}
 
 			if model.Created != nil && *model.Created > 0 {
 				createdTime := time.Unix(*model.Created, 0)
 				details.ModifiedAt = &createdTime
+			}
+
+			if contextLength != nil && *contextLength > 0 {
+				details.MaxContextLength = contextLength
+			}
+
+			if model.OwnedBy != nil && *model.OwnedBy != "" {
+				details.Publisher = model.OwnedBy
 			}
 
 			modelInfo.Details = details

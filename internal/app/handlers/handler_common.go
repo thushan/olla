@@ -1,8 +1,7 @@
 package handlers
 
 import (
-	"context"
-	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/thushan/olla/internal/core/constants"
@@ -50,19 +49,34 @@ func extractProviderFromPath(path string) (provider string, remainingPath string
 	return provider, remainingPath, true
 }
 
-// modifyRequestPath updates the request path for backend routing.
-// preserves the original path in context for logging/debugging
-func (a *Application) modifyRequestPath(r *http.Request, newPath string) *http.Request {
-	// store original path for reference
-	ctx := context.WithValue(r.Context(), constants.ContextOriginalPathKey, r.URL.Path)
+// staticSupportedProviders is the single source of truth for provider types
+// recognised when the profile factory isn't available - test contexts and the
+// hardcoded route registration in registerStaticProviderRoutes. Production
+// always goes through the profile factory (loaded from config/profiles/*.yaml);
+// this list only matters for that fallback path.
+//
+// Three call sites used to each keep their own copy of this list - getStaticProviders
+// (server_routes.go), isProviderSupported's fallback (below) and createProviderProfile's
+// OpenAI-compatible fallback (handler_provider_common.go) - and they drifted:
+// LMDeploy, SGLang, DMR and OMLX were inconsistently present across the three.
+var staticSupportedProviders = []string{
+	constants.ProviderTypeLemonade,
+	constants.ProviderTypeOllama,
+	constants.ProviderTypeLMStudio,
+	constants.ProviderTypeOpenAI,
+	constants.ProviderTypeLMDeploy,
+	constants.ProviderTypeSGLang,
+	constants.ProviderTypeVLLM,
+	constants.ProviderTypeOMLX,
+	constants.ProviderTypeRapidMLX,
+	constants.ProviderTypeDockerMR,
+	constants.ProviderTypeTextEmbeddingsInference,
+}
 
-	// update path
-	r.URL.Path = newPath
-	if r.URL.RawPath != "" {
-		r.URL.RawPath = newPath
-	}
-
-	return r.WithContext(ctx)
+// isStaticSupportedProvider reports whether provider (already normalised) is
+// one of staticSupportedProviders.
+func isStaticSupportedProvider(provider string) bool {
+	return slices.Contains(staticSupportedProviders, provider)
 }
 
 // isProviderSupported checks if a provider type is valid using the profile factory
@@ -76,27 +90,11 @@ func (a *Application) isProviderSupported(provider string) bool {
 	}
 
 	// fallback for tests when profile factory is not available
-	// check against the static provider list used in registerStaticProviderRoutes
-	// this ensures consistency between validation and route registration
-	staticProviders := map[string]bool{
-		constants.ProviderTypeLemonade: true,
-		constants.ProviderTypeLMDeploy: true,
-		constants.ProviderTypeLMStudio: true,
-		constants.ProviderTypeOllama:   true,
-		constants.ProviderTypeOpenAI:   true,
-		constants.ProviderTypeSGLang:   true,
-		constants.ProviderTypeVLLM:     true,
-	}
-	return staticProviders[normalised]
-}
-
-// getProviderPrefix returns the canonical /olla/<provider> prefix (no trailing slash) for strip-and-forward routing.
-func getProviderPrefix(provider string) string {
-	return constants.DefaultOllaProxyPathPrefix + provider
+	return isStaticSupportedProvider(normalised)
 }
 
 // getRawProviderPrefix extracts the /olla/<provider> prefix (no trailing slash) from the incoming request path.
-// Unlike getProviderPrefix, this preserves the original spelling used by the caller
+// It preserves the original spelling used by the caller
 // (e.g., /olla/lmstudio rather than /olla/lm-studio) so that path stripping works
 // even when the caller uses an alias spelling.
 func getRawProviderPrefix(path string) string {
@@ -104,9 +102,9 @@ func getRawProviderPrefix(path string) string {
 		return constants.DefaultOllaProxyPathPrefix
 	}
 	withoutBase := strings.TrimPrefix(path, constants.DefaultOllaProxyPathPrefix)
-	slashIdx := strings.Index(withoutBase, constants.DefaultPathPrefix)
-	if slashIdx == -1 {
+	before, _, ok := strings.Cut(withoutBase, constants.DefaultPathPrefix)
+	if !ok {
 		return constants.DefaultOllaProxyPathPrefix + withoutBase
 	}
-	return constants.DefaultOllaProxyPathPrefix + withoutBase[:slashIdx]
+	return constants.DefaultOllaProxyPathPrefix + before
 }

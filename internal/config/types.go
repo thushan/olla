@@ -7,6 +7,8 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,11 +31,13 @@ type Config struct {
 	ModelAliases  map[string][]string `yaml:"model_aliases,omitempty"`
 	Logging       LoggingConfig       `yaml:"logging"`
 	Filename      string              `yaml:"-"`
+	UnknownKeys   []UnknownKey        `yaml:"-"` // keys in the file that nothing reads
+	Dashboard     DashboardConfig     `yaml:"dashboard"`
 	Translators   TranslatorsConfig   `yaml:"translators"`
 	ModelRegistry ModelRegistryConfig `yaml:"model_registry"`
 	Discovery     DiscoveryConfig     `yaml:"discovery"`
-	Proxy         ProxyConfig         `yaml:"proxy"`
 	Server        ServerConfig        `yaml:"server"`
+	Proxy         ProxyConfig         `yaml:"proxy"`
 	Engineering   EngineeringConfig   `yaml:"engineering"`
 }
 
@@ -91,18 +95,122 @@ func (c *CorsConfig) Validate() error {
 	// The CORS spec forbids Access-Control-Allow-Origin: * when credentials are in play.
 	// Browsers will refuse the response, so this is a startup error rather than a warning.
 	if c.AllowCredentials {
-		for _, origin := range c.AllowedOrigins {
-			if origin == "*" {
-				return errors.New("cors: allow_credentials=true is incompatible with allowed_origins=[\"*\"]; list explicit origins instead")
-			}
+		if slices.Contains(c.AllowedOrigins, "*") {
+			return errors.New("cors: allow_credentials=true is incompatible with allowed_origins=[\"*\"]; list explicit origins instead")
 		}
 	}
 	return nil
 }
 
-// GetAddress returns the server address in host:port format
+// AccessPolicyConfig is a network-layer allow rule shared by the dashboard's
+// gated zones. A request must pass both checks; there is no auth behind them,
+// so network restriction is the only control.
+type AccessPolicyConfig struct {
+	// AllowedCIDRs is matched against the TCP-layer source from r.RemoteAddr
+	// only. Proxy headers (X-Forwarded-For, X-Real-IP) are never consulted,
+	// under any configuration: Olla's listener legitimately binds 0.0.0.0 and
+	// trusting those headers without a separate trust mechanism would let any
+	// client spoof past the gate. Required, non-empty, when the zone using
+	// this policy is active.
+	AllowedCIDRs []string `yaml:"allowed_cidrs"`
+
+	// AllowedHosts is matched against r.Host with the :port suffix stripped
+	// and the comparison case-insensitive. May be empty: any Host that parses
+	// as an IP literal is always accepted, so an operator browsing
+	// via http://192.168.1.10:40114/internal/ui/ needs no entry here. List
+	// only the non-IP hostnames you want to allow (e.g. a LAN mDNS name).
+	AllowedHosts []string `yaml:"allowed_hosts"`
+
+	// allowedCIDRsParsed is populated by Validate so the hot request path
+	// never re-parses. Validate must run once at startup before any handler
+	// wrapped by this policy accepts a request.
+	allowedCIDRsParsed []*net.IPNet
+}
+
+// DashboardConfig controls the embedded read-only admin dashboard, served from
+// the existing HTTP listener at /internal/ui/.
+type DashboardConfig struct {
+	// AccessPolicy gates /internal/ui/* unconditionally whenever Enabled is
+	// true. GateInternalAPI exists for forward compatibility but is inert on
+	// this branch (see GateInternalAPI).
+	AccessPolicy AccessPolicyConfig `yaml:"access_policy"`
+
+	// Enabled controls whether /internal/ui/* routes are registered at all.
+	// The embedded assets are always compiled into the binary; this only
+	// governs whether they are ever served.
+	Enabled bool `yaml:"enabled"`
+
+	// GateInternalAPI is reserved for a later change that opts the rest of
+	// /internal/* (and /version) into the same AccessPolicy. It is INERT for
+	// now: setting it true has no effect. Defaults to false because
+	// defaulting it on would silently break existing deployments that scrape
+	// /internal/metrics or poll /internal/health from hosts the policy would
+	// reject. The field ships now so that later change needs no config migration.
+	GateInternalAPI bool `yaml:"gate_internal_api"`
+}
+
+// ParsedCIDRs returns the CIDR nets populated by AccessPolicyConfig.Validate.
+// Returns nil if Validate has not run, which the dashboard registration helper
+// treats as deny-all rather than silently allowing everything.
+func (c *DashboardConfig) ParsedCIDRs() []*net.IPNet {
+	return c.AccessPolicy.allowedCIDRsParsed
+}
+
+// Validate parses the access policy's CIDRs so the request path doesn't have
+// to. No-op when the dashboard is disabled, so an explicit off switch validates
+// clean without forcing the operator to also populate the allowlists.
+//
+// GateInternalAPI is deliberately inert for now (the wrapping that would
+// extend AccessPolicy to the rest of /internal/* isn't implemented yet), so a
+// startup slog.Warn fires when it is set true. Without the warning an operator
+// who sets the flag sees silent acceptance, assumes the gate is active, and
+// is surprised when /internal/* stays open. The field itself is kept so that
+// later change needs no config migration.
+func (c *DashboardConfig) Validate() error {
+	if c.GateInternalAPI {
+		slog.Warn("dashboard.gate_internal_api is set but inert on this build; /internal/* is NOT gated by the dashboard access policy",
+			"gate_internal_api", true,
+			"reason", "wrapping is not yet wired; treating the flag as a no-op to preserve existing monitoring scrapes")
+	}
+	if !c.Enabled {
+		return nil
+	}
+	if err := c.AccessPolicy.Validate("dashboard"); err != nil {
+		return fmt.Errorf("dashboard config invalid: %w", err)
+	}
+	return nil
+}
+
+// ValidateAccessPolicy checks the access policy's CIDRs parse and stashes the
+// parsed nets on the struct for the hot path. zone names the calling config in
+// errors so the operator can tell which section has the bad entry.
+func (c *AccessPolicyConfig) Validate(zone string) error {
+	if len(c.AllowedCIDRs) == 0 {
+		return fmt.Errorf("%s: access_policy.allowed_cidrs must not be empty", zone)
+	}
+	parsed := make([]*net.IPNet, 0, len(c.AllowedCIDRs))
+	for _, raw := range c.AllowedCIDRs {
+		_, network, err := net.ParseCIDR(raw)
+		if err != nil {
+			return fmt.Errorf("%s: invalid access_policy.allowed_cidrs entry %q: %w", zone, raw, err)
+		}
+		parsed = append(parsed, network)
+	}
+	c.allowedCIDRsParsed = parsed
+	return nil
+}
+
+// GetAddress returns the listen address in host:port format. IPv6 hosts may be
+// written bare ("::", "::1") or bracketed ("[::]") in config; both bind. A bare
+// literal can't go through Sprintf("%s:%d") because ":::40114" is unparseable,
+// so one pair of brackets is stripped and net.JoinHostPort re-adds them where
+// the address family needs them. An empty host stays ":port" (all interfaces).
 func (s *ServerConfig) GetAddress() string {
-	return fmt.Sprintf("%s:%d", s.Host, s.Port)
+	host := s.Host
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(s.Port))
 }
 
 // ServerRequestLimits defines request size and validation limits
@@ -151,9 +259,18 @@ type ProxyConfig struct {
 	ReadTimeout           time.Duration        `yaml:"read_timeout"`
 	ResponseHeaderTimeout time.Duration        `yaml:"response_header_timeout"`
 	TLSHandshakeTimeout   time.Duration        `yaml:"tls_handshake_timeout"`
-	RetryBackoff          time.Duration        `yaml:"retry_backoff"` // Deprecated: Use model_registry.routing_strategy instead. TODO: Removal: v0.1.0
+	RetryBackoff          time.Duration        `yaml:"retry_backoff"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
 	StreamBufferSize      int                  `yaml:"stream_buffer_size"`
-	MaxRetries            int                  `yaml:"max_retries"` // Deprecated: Use model_registry.routing_strategy instead. TODO: Removal: v0.1.0
+	MaxRetries            int                  `yaml:"max_retries"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
+	Retry                 RetryConfig          `yaml:"retry"`
+}
+
+// RetryConfig controls failover between endpoints for a single request. Only
+// connection failures fail over; timeouts and HTTP error statuses do not.
+type RetryConfig struct {
+	MaxAttempts   int  `yaml:"max_attempts"`   // 0 = every eligible endpoint once
+	Enabled       bool `yaml:"enabled"`        // false = one attempt, no failover
+	NonIdempotent bool `yaml:"non_idempotent"` // allow POST/PATCH/DELETE to fail over after a connection failure
 }
 
 // DiscoveryConfig holds service discovery configuration
@@ -229,8 +346,8 @@ type EngineeringConfig struct {
 
 // ModelRegistryConfig holds model registry configuration
 type ModelRegistryConfig struct {
-	RoutingStrategy ModelRoutingStrategy `yaml:"routing_strategy"`
 	Type            string               `yaml:"type"`
+	RoutingStrategy ModelRoutingStrategy `yaml:"routing_strategy"`
 	Unification     UnificationConfig    `yaml:"unification"`
 	EnableUnifier   bool                 `yaml:"enable_unifier"`
 }
@@ -248,20 +365,14 @@ type ModelRoutingStrategyOptions struct {
 	DiscoveryRefreshOnMiss bool          `yaml:"discovery_refresh_on_miss"`
 }
 
-// UnificationConfig holds model unification configuration
+// UnificationConfig holds model unification configuration. Kept to only the
+// fields NewUnifiedMemoryModelRegistry actually consumes - Enabled, CacheTTL,
+// CustomRules and FamilyOverrides used to exist here too but were parsed and
+// silently ignored, so accepted configuration had no runtime effect. Removed
+// rather than left as a trap for the next field added here.
 type UnificationConfig struct {
-	CustomRules     []UnificationRuleConfig `yaml:"custom_rules"`
-	CacheTTL        time.Duration           `yaml:"cache_ttl"`
-	Enabled         bool                    `yaml:"enabled"`
-	StaleThreshold  time.Duration           `yaml:"stale_threshold"`
-	CleanupInterval time.Duration           `yaml:"cleanup_interval"`
-}
-
-// UnificationRuleConfig defines custom unification rules
-type UnificationRuleConfig struct {
-	FamilyOverrides map[string]string `yaml:"family_overrides"`
-	NamePatterns    map[string]string `yaml:"name_patterns"`
-	Platform        string            `yaml:"platform"`
+	StaleThreshold  time.Duration `yaml:"stale_threshold"`
+	CleanupInterval time.Duration `yaml:"cleanup_interval"`
 }
 
 // TranslatorsConfig holds translator-specific configuration

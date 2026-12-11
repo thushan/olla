@@ -121,7 +121,7 @@ discovery:
 > request for it, which can take longer than the proxy's default 30s
 > `response_header_timeout` and surface as a `502` cold-start failure. If you see
 > this, raise the timeout in the `proxy` block (see
-> [Configuration Reference](../../configuration/reference/)):
+> [Configuration Reference](../../configuration/reference.md)):
 >
 > ```yaml
 > proxy:
@@ -130,9 +130,12 @@ discovery:
 
 ### Production Setup: Multiple Instances
 
-Load balance across multiple Lemonade SDK instances:
+Load balance across multiple Lemonade SDK instances. Priorities only take effect with the `priority` load balancer:
 
 ```yaml
+proxy:
+  load_balancer: "priority"
+
 discovery:
   static:
     endpoints:
@@ -141,27 +144,18 @@ discovery:
         name: "lemonade-npu"
         type: "lemonade"
         priority: 100
-        tags:
-          hardware: npu
-          location: office
 
       # Secondary GPU-optimised instance
       - url: "http://gpu-server:8000"
         name: "lemonade-gpu"
         type: "lemonade"
         priority: 90
-        tags:
-          hardware: igpu
-          location: office
 
       # Fallback CPU instance
       - url: "http://cpu-server:8000"
         name: "lemonade-cpu"
         type: "lemonade"
         priority: 75
-        tags:
-          hardware: cpu
-          location: backup
 ```
 
 Olla will:
@@ -379,6 +373,10 @@ curl -X POST http://localhost:40114/olla/lemonade/api/v1/load \
 
 These requests are **forwarded transparently** to the Lemonade SDK backend. Olla does not process or modify them beyond routing.
 
+### Anthropic Messages API
+
+The Lemonade profile does not enable Anthropic passthrough (it declares `/v1/messages` only so direct `/olla/proxy/v1/messages` calls keep it as a candidate), so `/olla/anthropic/v1/messages` requests are translated to OpenAI chat and sent to `/api/v1/chat/completions`, the path the Lemonade profile declares. This also holds when Lemonade shares a fleet with backends that mount the API elsewhere (the path is chosen per endpoint, including on failover). See [API Translation](../../concepts/api-translation.md).
+
 ## Lemonade SDK Features (Proxied)
 
 The following features are **provided by Lemonade SDK** and accessed through Olla's proxy:
@@ -477,7 +475,7 @@ version: "1.0"
 # Override default timeouts
 characteristics:
   timeout: 5m  # Increase for large models
-  max_concurrent_requests: 50
+  max_concurrent_requests: 50  # metadata only, Olla does not enforce it
 
 # Add custom routing prefixes
 routing:
@@ -568,17 +566,23 @@ Use these for:
 
 Configure how Olla selects Lemonade backends:
 
-### Priority-Based (Default)
+### Priority-Based
 
 ```yaml
-balancer:
-  strategy: priority
+proxy:
+  load_balancer: priority
 
-endpoints:
-  - url: "http://npu-server:8000"
-    priority: 100  # Always prefer NPU
-  - url: "http://cpu-server:8000"
-    priority: 75   # Fallback to CPU
+discovery:
+  static:
+    endpoints:
+      - url: "http://npu-server:8000"
+        name: "lemonade-npu"
+        type: "lemonade"
+        priority: 100  # Always prefer NPU
+      - url: "http://cpu-server:8000"
+        name: "lemonade-cpu"
+        type: "lemonade"
+        priority: 75   # Fallback to CPU
 ```
 
 Always uses highest-priority healthy backend.
@@ -586,14 +590,20 @@ Always uses highest-priority healthy backend.
 ### Round-Robin
 
 ```yaml
-balancer:
-  strategy: round_robin
+proxy:
+  load_balancer: round-robin
 
-endpoints:
-  - url: "http://server1:8000"
-    priority: 100
-  - url: "http://server2:8000"
-    priority: 100  # Equal priority
+discovery:
+  static:
+    endpoints:
+      - url: "http://server1:8000"
+        name: "lemonade-1"
+        type: "lemonade"
+        priority: 100
+      - url: "http://server2:8000"
+        name: "lemonade-2"
+        type: "lemonade"
+        priority: 100  # Equal priority
 ```
 
 Distributes requests evenly across backends.
@@ -601,12 +611,18 @@ Distributes requests evenly across backends.
 ### Least Connections
 
 ```yaml
-balancer:
-  strategy: least_connections
+proxy:
+  load_balancer: least-connections
 
-endpoints:
-  - url: "http://server1:8000"
-  - url: "http://server2:8000"
+discovery:
+  static:
+    endpoints:
+      - url: "http://server1:8000"
+        name: "lemonade-1"
+        type: "lemonade"
+      - url: "http://server2:8000"
+        name: "lemonade-2"
+        type: "lemonade"
 ```
 
 Routes to backend with fewest active connections.
@@ -697,8 +713,6 @@ Enable unified model catalogue:
 ```yaml
 model_registry:
   enable_unifier: true
-  unification:
-    enabled: true
 ```
 
 Benefits:
@@ -723,22 +737,25 @@ discovery:
         check_interval: 10s # Check frequency
 ```
 
-### 3. Tag Backends by Hardware
+### 3. Rank Backends by Hardware
 
-Use tags for hardware-specific routing:
+Use `priority` to prefer faster hardware, with the others as failover. Priorities only take effect with the `priority` load balancer:
 
 ```yaml
-endpoints:
-  - url: "http://npu-server:8000"
-    name: "lemonade-npu"
-    tags:
-      hardware: npu
-      recipe: oga-npu
-  - url: "http://cpu-server:8000"
-    name: "lemonade-cpu"
-    tags:
-      hardware: cpu
-      recipe: oga-cpu
+proxy:
+  load_balancer: "priority"
+
+discovery:
+  static:
+    endpoints:
+      - url: "http://npu-server:8000"
+        name: "lemonade-npu"
+        type: "lemonade"
+        priority: 100
+      - url: "http://cpu-server:8000"
+        name: "lemonade-cpu"
+        type: "lemonade"
+        priority: 50
 ```
 
 ### 4. Monitor Health Actively
@@ -819,3 +836,7 @@ curl -X POST http://localhost:40114/olla/lemonade/api/v1/chat/completions \
 - **[Model Unification](../../concepts/model-unification.md)** - Unified model catalogue
 - **[Load Balancing](../../concepts/load-balancing.md)** - Configure multi-backend setups
 - **[Lemonade SDK Documentation](https://lemonade-server.ai/docs/)** - Official Lemonade documentation
+
+## Further Reading
+
+- TensorFoundry's [LLM Inference Servers Compared](https://tensorfoundry.io/blog/llm-inference-servers-compared) - covers Lemonade in its "Also in the field" section; the head-to-head comparison table is vLLM, SGLang, llama.cpp and Ollama

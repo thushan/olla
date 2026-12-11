@@ -14,11 +14,11 @@ They make it easier to adopt and manage local models in corporate or home enviro
 
 More companies are moving workloads to local or on-premises (or own-cloud hosted) models because they offer:
 
-* **Data privacy** – Sensitive information stays inside your network.
-* **Compliance** – Easier to meet regulatory requirements without sending data to third-party APIs.
-* **Cost control** – No unpredictable API bills; you pay once for hardware and run as much as you like.
-* **Latency** – Responses are generated within your own LAN, not across the internet.
-* **Customisation** – Fine-tune or swap models without vendor lock-in.
+* **Data privacy** - Sensitive information stays inside your network.
+* **Compliance** - Easier to meet regulatory requirements without sending data to third-party APIs.
+* **Cost control** - No unpredictable API bills; you pay once for hardware and run as much as you like.
+* **Latency** - Responses are generated within your own LAN, not across the internet.
+* **Customisation** - Fine-tune or swap models without vendor lock-in.
 
 ## Use Cases
 
@@ -27,10 +27,10 @@ More companies are moving workloads to local or on-premises (or own-cloud hosted
 Perfect for enthusiasts running multiple LLM instances:
 
 - **Multi-GPU Setups**: Route between different models on various GPUs
-- **Model Experimentation**: Easy switching between Ollama, LM Studio and OpenAI backends  
+- **Model Experimentation**: Easy switching between Ollama, LM Studio and OpenAI-compatible backends
 - **Resource Management**: Automatic failover when local resources are busy
 - **Cost Optimisation**: Priority routing (local first, cloud fallback via native [LiteLLM](integrations/backend/litellm.md) support)
-- **Hybrid Cloud**: Access GPT-4, Claude, and 100+ cloud models when needed
+- **Hybrid Cloud**: Access cloud models when needed via a LiteLLM backend (GPT-4, Claude, and 100+ providers)
 
 ```yaml
 # Home lab config - local first, cloud fallback
@@ -39,7 +39,7 @@ discovery:
   static:
     endpoints:
       - name: "rtx-4090-mobile"
-        url: "http://localhost:11434" 
+        url: "http://localhost:11434"
         type: "ollama"
         priority: 100  # Highest priority - use local when available
         
@@ -81,7 +81,7 @@ Seamlessly combine local and cloud models with native LiteLLM support:
 
 - **Smart Routing**: Use local models for sensitive data, cloud for complex tasks
 - **Cost Control**: Prioritise free local models, failover to paid APIs
-- **Best-of-Both**: GPT-4 for coding, local Llama for chat, Claude for analysis
+- **Best-of-Both**: Cloud models via LiteLLM for complex tasks, local Llama for everyday chat
 - **Unified Interface**: One API endpoint for all models (local and cloud)
 
 ```yaml
@@ -116,6 +116,8 @@ Mission-critical AI infrastructure at scale:
 - **Performance Monitoring**: Circuit breakers, health checks, metrics
 - **Vendor Diversity**: Mix of cloud providers (via LiteLLM) and on-premise infrastructure
 
+For deployments that outgrow a single-proxy setup, TensorFoundry's [FoundryOS](https://tensorfoundry.io/products/foundryos) targets large GPU deployments and [Alloy](https://tensorfoundry.io/products/alloy) provides a multi-provider control plane.
+
 ```yaml
 # Enterprise config - high performance, observability
 proxy:
@@ -129,7 +131,7 @@ server:
 
 ## How Olla is Used
 
-Olla sits between your applications and local AI runtimes (eg. Ollama, LM Studio, vLLM etc) to:
+Olla sits between your applications and local AI runtimes (eg. Ollama, LM Studio, vLLM, oMLX, Rapid-MLX etc) to:
 
 * **Unify multiple local backends** under one consistent API.
 * **Route intelligently** between models based on size, speed, and task fit.
@@ -164,15 +166,15 @@ discovery:
         priority: 50
       - url: "http://localhost:1234"
         name: "local-lm-studio"
-        type: "lmstudio"
+        type: "lm-studio"
         priority: 50
       - url: "http://corp-ollama.acmecorp.com:11434"
         name: "work-ollama"
         type: "ollama"
         priority: 100
       - url: "http://corp-lmstudio.acmecorp.com:1234"
-        name: "local-lm-studio"
-        type: "work-lmstudio"
+        name: "work-lm-studio"
+        type: "lm-studio"
         priority: 100
 ```
 
@@ -232,7 +234,7 @@ claude
 - ✅ **Streaming**: Real-time responses with Server-Sent Events
 - ✅ **Tool Use**: Function calling and tool integration
 - ✅ **Vision**: Multi-modal image input support
-- ✅ **Local Models**: Use Ollama, LM Studio, vLLM, llama.cpp
+- ✅ **Local Models**: Use Ollama, LM Studio, vLLM, llama.cpp, oMLX, Rapid-MLX
 - ✅ **Load Balancing**: Automatic failover across backends
 
 ### Integration Guides

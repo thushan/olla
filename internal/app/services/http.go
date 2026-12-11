@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"time"
 
-	"github.com/thushan/olla/internal/util"
-
 	"github.com/thushan/olla/internal/app/handlers"
+	"github.com/thushan/olla/internal/app/handlers/dashboard"
 	"github.com/thushan/olla/internal/app/middleware"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
@@ -22,6 +25,13 @@ const (
 	// attacks. A legitimate client sends its full header set well within 10 s; slow
 	// backends are handled by proxy.ConnectionTimeout which applies much later.
 	defaultReadHeaderTimeout = 10 * time.Second
+
+	// minMaxHeaderBytes floors the derived MaxHeaderBytes. A configured value of
+	// zero or negative must not be read as "disable the cap" (Go's http.Server
+	// treats <=0 as "use the 1 MiB default", which is a reasonable fallback, but
+	// a small positive misconfiguration deserves a sane floor rather than
+	// crippling every request with oversized-but-legitimate headers).
+	minMaxHeaderBytes = 4 * 1024
 )
 
 // HTTPService manages the HTTP server lifecycle and route registration. It coordinates
@@ -66,10 +76,6 @@ func (s *HTTPService) Name() string {
 // Start initialises and starts the HTTP server
 func (s *HTTPService) Start(ctx context.Context) error {
 	s.logger.Info("Initialising HTTP service")
-
-	if !util.IsPortAvailable(s.config.Host, s.config.Port) {
-		return fmt.Errorf("port %d is already in use on host %s", s.config.Port, s.config.Host)
-	}
 
 	// Resolve service dependencies now that all services are started
 	if s.statsService != nil {
@@ -137,9 +143,18 @@ func (s *HTTPService) Start(ctx context.Context) error {
 	}
 	s.application = app
 
-	// Wire sticky session stats if enabled — proxySvc holds the wrapper.
+	// Wire sticky session stats if enabled - proxySvc holds the wrapper.
 	if s.proxySvc != nil {
 		s.application.SetStickyStatsFn(s.proxySvc.StickyStats)
+	}
+
+	// Wire real security adapters so non-proxy routes get size validation.
+	// This is separate from the security chain (which handles proxy routes) so
+	// non-proxy routes are protected without requiring full chain enforcement.
+	if s.securitySvc != nil {
+		if adapters, adapterErr := s.securitySvc.GetAdapters(); adapterErr == nil && adapters != nil {
+			s.application.SetSecurityAdapters(adapters)
+		}
 	}
 
 	s.application.RegisterRoutes()
@@ -159,34 +174,104 @@ func (s *HTTPService) Start(ctx context.Context) error {
 			"allow_credentials", s.fullConfig.Server.Cors.AllowCredentials)
 	}
 
+	addr := s.config.GetAddress()
+
+	ln, err := bindListener(ctx, addr)
+	if err != nil {
+		return err
+	}
+
 	s.server = &http.Server{
-		Addr:              s.config.GetAddress(),
+		Addr:              addr,
 		Handler:           root,
 		ReadTimeout:       readTimeout,
 		ReadHeaderTimeout: readHeaderTimeout,
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytesFromConfig(s.fullConfig.Server.RequestLimits.MaxHeaderSize),
 	}
 
-	go func() {
-		s.logger.Info("HTTP server listening",
-			"address", s.server.Addr,
-			"readTimeout", readTimeout,
-			"readHeaderTimeout", readHeaderTimeout,
-			"writeTimeout", writeTimeout,
-			"idleTimeout", idleTimeout)
+	s.logger.Info("HTTP server listening",
+		"address", addr,
+		"readTimeout", readTimeout,
+		"readHeaderTimeout", readHeaderTimeout,
+		"writeTimeout", writeTimeout,
+		"idleTimeout", idleTimeout)
 
-		if serr := s.server.ListenAndServe(); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+	go func() {
+		if serr := s.server.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
 			s.logger.Error("HTTP server error", "error", serr)
 		}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
-
-	s.logger.Info("Olla started, waiting for requests...", "bind", s.server.Addr)
+	s.logger.Info("Olla started, waiting for requests...", "bind", addr)
 
 	s.printWarnings()
+	s.printDashboardURL(addr)
 	return nil
+}
+
+// printDashboardURL logs a standout line pointing at the admin dashboard once
+// the server is otherwise fully up. It runs after printWarnings so it is the
+// last thing an operator sees at the bottom of the startup log, mirroring the
+// InfoWithStatus "[ OK ]" treatment Stop() already uses for its loudest line.
+// Skipped silently if the bind address can't be turned into a URL - this is
+// cosmetic, not worth failing startup over.
+//
+// The line is honest about asset presence: a binary built without `make
+// build-web` (e.g. via `go install`) carries only the .gitkeep sentinel, so
+// the dashboard route would 503 on every request. Claiming "ready" there
+// sends the operator on a dead debugging loop. We log a separate line that
+// names the fix instead.
+func (s *HTTPService) printDashboardURL(bindAddr string) {
+	if !s.fullConfig.Dashboard.Enabled {
+		return
+	}
+
+	url, ok := dashboardURL(bindAddr)
+	if !ok {
+		return
+	}
+
+	s.logger.Info(dashboardStartupLine(url, dashboard.AssetsBuilt()))
+}
+
+// dashboardStartupLine renders the line printDashboardURL emits for a given
+// URL and asset-present flag. Split out so the decision is unit-testable
+// without standing up a logger.
+func dashboardStartupLine(url string, assetsBuilt bool) string {
+	if assetsBuilt {
+		return fmt.Sprintf("Admin dashboard ready - %s", url)
+	}
+	return fmt.Sprintf("Admin dashboard at %s (assets not built - run `make build-web` or use a release binary)", url)
+}
+
+// dashboardURL derives a clickable dashboard URL from a listener bind address.
+// An unspecified host (0.0.0.0, ::, [::], or an empty host) isn't something a
+// browser can open, so it's substituted with localhost. IPv6 literals are
+// bracketed for a valid URL authority.
+func dashboardURL(bindAddr string) (string, bool) {
+	host, port, err := net.SplitHostPort(bindAddr)
+	if err != nil || port == "" {
+		return "", false
+	}
+
+	// net.JoinHostPort brackets IPv6 literals itself, so displayHost is left
+	// unbracketed here regardless of address family.
+	displayHost := host
+	if addr, perr := netip.ParseAddr(host); host == "" || (perr == nil && addr.IsUnspecified()) {
+		displayHost = "localhost"
+	}
+
+	// RFC 6874: a zone delimiter inside a URL host must be percent-encoded as
+	// %25. A bind address always carries the raw zone, so encode
+	// unconditionally: a zone such as "253" must not be mistaken for an
+	// already-encoded "%25" prefix.
+	if strings.Contains(displayHost, ":") {
+		displayHost = strings.Replace(displayHost, "%", "%25", 1)
+	}
+
+	return fmt.Sprintf("http://%s/internal/ui/", net.JoinHostPort(displayHost, port)), true
 }
 
 // applyCORS wraps the root handler with CORS as the outermost layer so that
@@ -205,6 +290,44 @@ func applyCORS(handler http.Handler, cfg config.CorsConfig) http.Handler {
 	return middleware.NewCORS(cfg).Handler(handler)
 }
 
+// bindListener binds a TCP listener on addr synchronously so that any
+// port-in-use error surfaces immediately to the caller. Using ListenConfig
+// means the listener also respects context cancellation during startup.
+func bindListener(ctx context.Context, addr string) (net.Listener, error) {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind %s: %w", addr, err)
+	}
+	return ln, nil
+}
+
+// maxHeaderBytesFromConfig derives http.Server's MaxHeaderBytes from the
+// configured server.request_limits.max_header_size (default 1 MiB; see
+// config/config.yaml). A zero or negative value is an unset/invalid config,
+// not an instruction to disable the cap, so it falls back to Go's own
+// http.DefaultMaxHeaderBytes (1 MiB) rather than leaving MaxHeaderBytes at
+// zero, which http.Server would otherwise also read as "use the default" but
+// only by accident. A small positive value is floored at minMaxHeaderBytes so
+// a misconfiguration cannot cripple every request's headers. No ceiling is
+// applied: request_limits is operator-supplied config, not attacker input,
+// and Go's header parsing bounds work to the configured limit rather than
+// pre-allocating it.
+func maxHeaderBytesFromConfig(configured int64) int {
+	if configured <= 0 {
+		return http.DefaultMaxHeaderBytes
+	}
+	if configured > math.MaxInt {
+		// Only reachable on a 32-bit build with a pathological config value;
+		// clamp rather than truncate via a silent int64->int wraparound.
+		return math.MaxInt
+	}
+	v := int(configured)
+	if v < minMaxHeaderBytes {
+		return minMaxHeaderBytes
+	}
+	return v
+}
+
 func (s *HTTPService) printWarnings() {
 	if s.fullConfig.Translators.Anthropic.Inspector.Enabled {
 		s.logger.Warn("Anthropic Inspector is ENABLED. DO NOT USE IN PROD.", "more_info", "https://thushan.github.io/olla/notes/anthropic-inspector/")
@@ -218,6 +341,11 @@ func (s *HTTPService) Stop(ctx context.Context) error {
 		s.logger.ResetLine()
 		s.logger.InfoWithStatus("Stopping HTTP server", "OK")
 	}()
+
+	// After the listener drains, so rejections that arrived during shutdown are counted.
+	if s.application != nil {
+		defer s.application.FlushRejectLogs()
+	}
 
 	if s.server != nil {
 		shutdownCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

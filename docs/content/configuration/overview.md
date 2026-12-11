@@ -70,15 +70,16 @@ The first file found is merged on top of the built-in defaults. Only one YAML fi
 
 ## Configuration Structure
 
-The configuration file is organised into six main sections:
+The configuration file is organised into seven main sections:
 
 ```yaml
-server:    # HTTP server and security settings
-proxy:     # Proxy engine and behaviour
-discovery: # Endpoint discovery and health checking
+server:         # HTTP server and security settings
+proxy:          # Proxy engine and behaviour
+discovery:      # Endpoint discovery and health checking
 model_registry: # Model management and unification
-logging:   # Logging configuration
-engineering: # Advanced debugging features
+translators:    # API translation (e.g., Anthropic Messages API)
+logging:        # Logging configuration
+engineering:    # Advanced debugging features
 ```
 
 ## Server Configuration
@@ -89,11 +90,11 @@ The `server` section controls the HTTP server, security and rate limiting.
 server:
   host: "localhost"  # Bind address (use 0.0.0.0 for all interfaces)
   port: 40114        # Listen port (4-OLLA)
-  read_timeout: 20s
+  read_timeout: 30s
   write_timeout: 0s  # Keep at 0s for streaming
   shutdown_timeout: 10s
   # idle_timeout: 120s  # Optional: connection idle timeout (default: no timeout)
-  request_logging: false # Enable HTTP request logging
+  request_logging: true  # Log HTTP requests (default: true; set false to reduce noise)
 ```
 
 Key settings:
@@ -111,8 +112,8 @@ Control the maximum size of incoming requests:
 ```yaml
 server:
   request_limits:
-    max_body_size: 52428800  # 50MB
-    max_header_size: 524288  # 512KB
+    max_body_size: 104857600  # 100MB
+    max_header_size: 1048576  # 1MB
 ```
 
 ### Rate Limiting
@@ -138,7 +139,7 @@ server:
 !!! info "Rate Limiting Behaviour"
     - Global limits apply across all clients
     - Per-IP limits use token bucket algorithm with burst capacity
-    - Health endpoints have separate limits to prevent monitoring disruption
+    - Proxied requests and the Anthropic translator routes (`/olla/anthropic/v1/*`) are rate limited. Health, status and model-listing endpoints (`/internal/*`, `/olla/models`) are not, so monitoring is never throttled
     - When behind a proxy, configure `trust_proxy_headers` and `trusted_proxy_cidrs` for accurate client IP detection
 
 See [Rate Limiting Reference](reference.md#rate-limiting) for complete details.
@@ -167,13 +168,13 @@ The `proxy` section controls request routing and proxy behaviour.
 
 ```yaml
 proxy:
-  engine: "sherpa"            # sherpa or olla
-  profile: "auto"             # auto, streaming or standard
-  load_balancer: "priority"   # priority, round-robin or least-connections
-  connection_timeout: 30s     # Timeout for establishing connections
-  response_timeout: 600s      # Timeout for complete response (10 minutes)
-  read_timeout: 120s         # Timeout for reading response chunks
-  stream_buffer_size: 8192   # Buffer size for streaming responses (8KB)
+  engine: "olla"                    # olla (default) or sherpa
+  profile: "auto"                   # auto, streaming or standard
+  load_balancer: "least-connections" # least-connections, priority, or round-robin
+  connection_timeout: 60s           # Timeout for establishing connections
+  response_timeout: 15m             # Timeout for complete response
+  read_timeout: 10m                 # Timeout for reading response chunks
+  stream_buffer_size: 8192          # Buffer size for streaming responses (8KB)
 ```
 
 ### Proxy Settings
@@ -182,21 +183,22 @@ Key timeout and retry settings:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| **connection_timeout** | Time to establish TCP connection | `30s` |
-| **response_timeout** | Maximum time for complete response | `600s` |
-| **read_timeout** | Time to wait for response chunks | `120s` |
+| **connection_timeout** | Time to establish TCP connection | `60s` |
+| **response_timeout** | Maximum time for complete response | `15m` |
+| **read_timeout** | Time to wait for response chunks | `10m` |
 | **stream_buffer_size** | Buffer size for SSE streaming | `8192` |
 
 > **ℹ️ Automatic Retry Behaviour**
-> 
-> As of v0.0.16, Olla automatically retries requests on connection failures. When a connection 
-> error occurs (e.g., refused connection, network unreachable), the proxy will automatically 
-> try the next available healthy endpoint. This continues until either a successful connection 
-> is made or all endpoints have been tried. The retry logic uses intelligent exponential backoff 
-> for marking failed endpoints as unhealthy.
 >
-> The deprecated fields `proxy.max_retries` and `proxy.retry_backoff` are no longer used and 
-> can be removed from your configuration.
+> When a connection to a backend fails (refused, reset, network unreachable), Olla marks
+> that endpoint unhealthy and retries the request on the next eligible endpoint, trying each
+> at most once. Timeouts and HTTP error statuses (5xx, 429) do not fail over, and a request
+> is never retried once any of the response has reached the client.
+>
+> The `proxy.retry` block turns this off (`enabled: false`), caps attempts (`max_attempts`)
+> or stops POST, PATCH and DELETE being replayed (`non_idempotent: false`). See
+> [Retry Behaviour](reference.md#retry-behaviour). The deprecated fields `proxy.max_retries`
+> and `proxy.retry_backoff` do nothing; Olla warns at startup if they are set.
 
 ### Proxy Engines
 
@@ -254,12 +256,15 @@ Each endpoint requires `url`, `name`, and `type`. The `priority` field is option
 
 | Field | Description | Example |
 |-------|-------------|---------|
-| **url** | Base URL of the endpoint | `http://localhost:11434` |
+| **url** | Base URL of the endpoint. Must be unique per endpoint: Olla keys endpoints by URL, so a repeat replaces the earlier entry (and logs a warning) | `http://localhost:11434` |
 | **name** | Unique identifier | `local-ollama` |
 | **type** | Platform type | `llamacpp`, `vllm`, `openai` (See [integrations](../integrations/overview.md#backend-endpoints)) |
 | **priority** | Selection priority (higher = preferred, default: `100`) | `100` |
 
 Current list of supported types can be found in [integrations](../integrations/overview.md#backend-endpoints).
+
+!!! note "Type auto-detection"
+    With `type` left empty or set to `auto`, Olla probes the endpoint and identifies llama.cpp, vLLM, oMLX and Rapid-MLX from the `owned_by` field in its `/v1/models` response (`llamacpp`, `vllm`, `omlx`, `rapid-mlx`). Each candidate is probed on its own discovery path (Ollama on `/api/tags`, LM Studio on `/api/v0/models`, the rest on `/v1/models`), and a response is only accepted as Ollama or LM Studio when it has that backend's shape. Setting `model_url` makes every candidate use that path instead. Any other OpenAI-compatible server is treated as `openai-compatible`. If your backend reports a different `owned_by` (a fork or a proxy in front of it), set an explicit `type`. An explicit type is never second-guessed.
 
 Optional fields:
 
@@ -286,7 +291,9 @@ discovery:
 ```
 
 !!! note "Discovery Behaviour"
-    Model discovery only runs on healthy endpoints. Failed discoveries disable the endpoint temporarily.
+    Periodic model discovery only runs on healthy endpoints. A failed discovery does not cancel discovery for other endpoints.
+
+    After five consecutive failures, discovery for that endpoint pauses for at least five minutes, or the configured discovery interval if longer. HTTP 4xx responses, including authentication failures, pause discovery immediately. Olla retries on the first periodic scan after the pause when the endpoint is healthy; a failed retry starts another pause. Discovery resumes automatically after the backend recovers, without restarting Olla. This pause affects model discovery, not endpoint health checks.
 
 ## Model Registry Configuration
 
@@ -303,7 +310,6 @@ model_registry:
       discovery_timeout: 2s
       discovery_refresh_on_miss: false
   unification:
-    enabled: true
     stale_threshold: 24h   # Model retention time
     cleanup_interval: 10m  # Cleanup frequency
 ```
@@ -336,6 +342,20 @@ Unification creates a single model catalogue across endpoints of the same type:
 
 See **[Model Unification](../concepts/model-unification.md)** for deduplication strategies, routing, and monitoring.
 
+## Translators Configuration
+
+The `translators` section enables API format translation. Currently only the Anthropic translator is supported; it allows Claude-compatible clients to reach OpenAI-compatible backends.
+
+```yaml
+translators:
+  anthropic:
+    enabled: true              # Mount the /olla/anthropic/v1/* endpoints
+    passthrough_enabled: true  # Forward directly to backends with native Anthropic support
+    max_message_size: 10485760 # 10MB request body limit
+```
+
+See [Configuration Reference](reference.md#translators-configuration) for the full field reference, including the inspector sub-section.
+
 ## Logging Configuration
 
 Control Olla's logging output:
@@ -356,6 +376,13 @@ logging:
 | **warn** | Warning conditions |
 | **error** | Error conditions only |
 
+An invalid value for `level`, `format` or `output` warns and falls back to the default rather than failing startup.
+
+!!! warning "TTY always wins for format"
+    On an interactive terminal, Olla always prints pretty/text logs, no matter what `logging.format` says in the config file - so `format: "json"` in `config.yaml` (typically set for Docker/production) won't change what you see running `olla` directly in a terminal. Off a TTY (piped, Docker, a service), the configured format is used as written. Set the `OLLA_LOGGING_FORMAT` environment variable to force a format everywhere, TTY or not.
+
+`output: "file"` adds a rotating file handler alongside stdout logging - it doesn't replace stdout. There's no environment variable for `output`; it's YAML-only.
+
 ## Engineering Configuration
 
 Advanced features for debugging and monitoring:
@@ -374,15 +401,18 @@ When enabled, displays:
 
 ## Environment Variables
 
-All configuration values can be overridden with environment variables:
+A curated set of configuration values can be overridden with environment variables:
 
 ```bash
 OLLA_SERVER_PORT=8080
 OLLA_PROXY_ENGINE=olla
-OLLA_LOG_LEVEL=debug
+OLLA_LOGGING_LEVEL=debug
 ```
 
-Pattern: `OLLA_<SECTION>_<KEY>` in uppercase with underscores.
+!!! note "Two logging variable sets"
+    `OLLA_LOG_LEVEL` controls the **bootstrap logger** (active before the config file is parsed). `OLLA_LOGGING_LEVEL` overrides `logging.level` from the YAML config and controls the **runtime logger**. For most uses, set `OLLA_LOGGING_LEVEL`. See [Environment Variables](reference.md#environment-variables) for the full list.
+
+Pattern: Environment variables are hand-mapped in `internal/config/config.go`; arbitrary `OLLA_*` names are not auto-derived from YAML paths.
 
 ## Validation
 

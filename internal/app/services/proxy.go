@@ -9,6 +9,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/balancer"
 	"github.com/thushan/olla/internal/adapter/metrics"
 	"github.com/thushan/olla/internal/adapter/proxy"
+	proxyconfig "github.com/thushan/olla/internal/adapter/proxy/config"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
@@ -102,7 +103,27 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 	// Create a discovery service adapter
 	s.discoveryService = &endpointRepositoryAdapter{repo: s.endpointRepo}
 
-	// Create metrics extractor with profile factory
+	metricsExtractor := s.newMetricsExtractor()
+	s.metricsExtractor = metricsExtractor
+
+	// Create proxy service
+	proxyFactory := proxy.NewFactory(s.statsCollector, metricsExtractor, s.logger)
+	s.proxyService, err = proxyFactory.Create(s.config.Engine, s.discoveryService, s.loadBalancer, proxyConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create proxy service: %w", err)
+	}
+
+	s.logger.Info("Proxy service initialised",
+		"engine", s.config.Engine,
+		"profile", s.config.Profile,
+		"balancer", s.config.LoadBalancer)
+
+	return nil
+}
+
+// newMetricsExtractor builds the metrics extractor, returning nil when the profile
+// factory or extractor cannot be created: the proxy runs fine without provider metrics.
+func (s *ProxyServiceWrapper) newMetricsExtractor() ports.MetricsExtractor {
 	s.logger.Info("Creating metrics extractor...")
 	profileFactory, err := profile.NewFactoryWithDefaults()
 	if err != nil {
@@ -136,21 +157,16 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 			}
 		}
 	}
-	s.metricsExtractor = metricsExtractor
+	return metricsExtractor
+}
 
-	// Create proxy service
-	proxyFactory := proxy.NewFactory(s.statsCollector, metricsExtractor, s.logger)
-	s.proxyService, err = proxyFactory.Create(s.config.Engine, s.discoveryService, s.loadBalancer, proxyConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create proxy service: %w", err)
-	}
-
-	s.logger.Info("Proxy service initialised",
-		"engine", s.config.Engine,
-		"profile", s.config.Profile,
-		"balancer", s.config.LoadBalancer)
-
-	return nil
+// cleanupable is an optional interface implemented by proxy engines that own
+// background goroutines or connection pools that must be released on shutdown.
+// Using a type-assert rather than embedding in ports.ProxyService keeps the
+// interface minimal and avoids forcing all current and future implementations
+// to add a no-op method.
+type cleanupable interface {
+	Cleanup()
 }
 
 // Stop gracefully shuts down the proxy service
@@ -159,6 +175,14 @@ func (s *ProxyServiceWrapper) Stop(ctx context.Context) error {
 
 	if s.stickyWrapper != nil {
 		s.stickyWrapper.Stop()
+	}
+
+	// Call Cleanup on the proxy engine if it supports it. This stops the
+	// cleanupLoop goroutine and releases per-endpoint connection pools,
+	// preventing a goroutine/resource leak if the engine is ever rebuilt
+	// in-process.
+	if c, ok := s.proxyService.(cleanupable); ok {
+		c.Cleanup()
 	}
 
 	defer func() {
@@ -190,6 +214,11 @@ func (s *ProxyServiceWrapper) createProxyConfiguration() *proxy.Configuration {
 		ResponseHeaderTimeout: s.config.ResponseHeaderTimeout,
 		TLSHandshakeTimeout:   s.config.TLSHandshakeTimeout,
 		StreamBufferSize:      s.config.StreamBufferSize,
+		Retry: proxyconfig.RetryPolicy{
+			Disabled:        !s.config.Retry.Enabled,
+			MaxAttempts:     s.config.Retry.MaxAttempts,
+			NoNonIdempotent: !s.config.Retry.NonIdempotent,
+		},
 	}
 }
 

@@ -13,6 +13,7 @@ This guide covers monitoring and observability for Olla deployments.
 > # Built-in endpoints (always enabled)
 > # /internal/health - Basic health check
 > # /internal/status - Detailed status
+> # /internal/metrics - Prometheus metrics (same data as /internal/status and /internal/stats/models)
 > # /internal/status/endpoints - Endpoint details
 > # /internal/stats/models - Model statistics
 > # /internal/stats/translators - Translator statistics
@@ -27,7 +28,7 @@ This guide covers monitoring and observability for Olla deployments.
 > - JSON logging for structured monitoring
 > - No external dependencies required
 > 
-> **Environment Variables**: `OLLA_LOG_LEVEL`, `OLLA_LOG_FORMAT`
+> **Environment Variables**: `OLLA_LOG_LEVEL` (bootstrap logger), `OLLA_LOGGING_LEVEL` / `OLLA_LOGGING_FORMAT` (post-config)
 
 ## Monitoring Overview
 
@@ -40,6 +41,8 @@ Effective monitoring helps you:
 - Track SLA compliance
 
 ## Built-in Monitoring
+
+> :memo: For a glanceable view without curling JSON, see the [Admin Dashboard](../dashboard.md), a read-only web UI served at `/internal/ui/`.
 
 ### Health Endpoint
 
@@ -180,13 +183,32 @@ Use these for:
 
 ### Log Configuration
 
-Configure appropriate logging:
+Olla has two logging layers with separate environment variables.
+
+**Bootstrap logger** (`OLLA_LOG_*`) - active before the YAML config is parsed, used for startup output and file rotation:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OLLA_LOG_LEVEL` | `info` | Log level for the early/bootstrap logger |
+| `OLLA_LOG_DIR` | `./logs` | Directory for rotating log files |
+| `OLLA_LOG_SIZE_MB` | `1` | Max size per log file (MB) before rotation |
+| `OLLA_LOG_MAX_BACKUPS` | `7` | Number of rotated files to retain |
+| `OLLA_LOG_MAX_AGE_DAYS` | `14` | Max age (days) before a rotated file is pruned |
+
+**Config-layer logger** (`OLLA_LOGGING_*`) - overrides the `logging:` YAML section after config is loaded:
+
+| Variable | Maps to | Notes |
+|---|---|---|
+| `OLLA_LOGGING_LEVEL` | `logging.level` | Runtime log level (`debug`, `info`, `warn`, `error`) |
+| `OLLA_LOGGING_FORMAT` | `logging.format` | `json` or `text` |
+
+Configure the runtime logger via YAML:
 
 ```yaml
 logging:
   level: "info"    # info for production, debug for troubleshooting
   format: "json"   # Structured logs for parsing
-  output: "stdout" # Or file path
+  output: "stdout" # Or a file path
 ```
 
 ### Log Levels
@@ -208,22 +230,47 @@ JSON format enables parsing:
   "time": "2024-01-15T10:30:00Z",
   "msg": "Request completed",
   "endpoint": "local-ollama",
-  "method": "POST",
-  "path": "/v1/chat/completions",
-  "status": 200,
+  "status": "completed",
+  "http_status": 200,
   "duration_ms": 125,
   "request_id": "550e8400-e29b-41d4-a716-446655440000"
 }
 ```
 
+`http_status` is the status the client received. A backend `5xx` is logged at `warn` so it stands out from
+normal completions; a backend `4xx` stays at `info`. Requests Olla refuses itself are logged once as
+`Request rejected` (sampled per client) instead.
+
 ## Prometheus Metrics
 
-### Exporting Metrics
+### Built-in endpoint
 
-While Olla doesn't have built-in Prometheus support, you can scrape the status endpoint:
+Olla exposes Prometheus text format at `/internal/metrics`, derived from the same snapshot as `/internal/status`:
+
+```bash
+curl http://localhost:40114/internal/metrics
+```
+
+Prometheus scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: olla
+    static_configs:
+      - targets: ['localhost:40114']
+    metrics_path: /internal/metrics
+```
+
+Key metrics include `olla_requests_total`, `olla_failures_total`, `olla_endpoints_healthy`, `olla_avg_latency_ms`, per-endpoint series with an `endpoint` label (`olla_endpoint_up` also includes `status`), and model usage series (`olla_models_*`, `olla_model_*`, `olla_model_endpoint_*`) matching [`/internal/stats/models`](../../api-reference/system.md#get-internalstatsmodels). See the [System Endpoints API Reference](../../api-reference/system.md#get-internalmetrics) for the full list.
+
+> :memo: When running in Docker, set `OLLA_SERVER_HOST=0.0.0.0` (or `server.host: "0.0.0.0"`) so the published port is reachable from the host.
+
+### Optional external exporter
+
+For translator-specific metrics or custom dashboards, you can still scrape JSON endpoints alongside `/internal/metrics`:
 
 ```python
-# prometheus_exporter.py
+# prometheus_exporter.py (optional - for /internal/stats/translators etc.)
 import requests
 import time
 from prometheus_client import start_http_server, Gauge, Histogram
@@ -240,7 +287,7 @@ tokens_per_second = Histogram('olla_tokens_per_second', 'Token generation speed'
 prompt_tokens = Histogram('olla_prompt_tokens', 'Prompt token count',
                           ['endpoint', 'model'])
 completion_tokens = Histogram('olla_completion_tokens', 'Completion token count',
-                              ['endpoint', 'model'])
+                          ['endpoint', 'model'])
 
 def collect_metrics():
     while True:
@@ -267,6 +314,8 @@ if __name__ == '__main__':
     start_http_server(8000)
     collect_metrics()
 ```
+
+Prefer `/internal/metrics` for proxy, endpoint, and model stats; use `/internal/stats/translators` when you need translation passthrough rates.
 
 ### Grafana Dashboard
 

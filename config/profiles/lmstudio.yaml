@@ -30,13 +30,16 @@ api:
     - /v1/completions     # 2: completions
     - /v1/embeddings      # 3: embeddings
     - /api/v0/models      # 4: legacy models endpoint
+    # /v1/responses needs LM Studio 0.3.29+, /v1/messages 0.4.1+; older releases 404.
+    - /v1/responses # 5: OpenAI Responses API
+    - /v1/messages # 6: Anthropic Messages API
   model_discovery_path: /api/v0/models
   health_check_path: /v1/models
 
 # Platform characteristics
 characteristics:
   timeout: 3m
-  max_concurrent_requests: 1  # LM Studio typically handles one at a time
+  max_concurrent_requests: 1  # Metadata only, not enforced by Olla
   default_priority: 90
   streaming_support: true
 

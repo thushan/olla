@@ -11,6 +11,27 @@ import (
 	"github.com/thushan/olla/internal/adapter/translator"
 )
 
+// countTokensWireResponse is the Anthropic-conformant wire shape for
+// POST /v1/messages/count_tokens. The spec returns {"input_tokens":N} only;
+// output_tokens and total_tokens are not part of this endpoint's contract.
+// Confirmed against vLLM, lmdeploy, bifrost, and litellm reference impls.
+type countTokensWireResponse struct {
+	InputTokens int `json:"input_tokens"`
+}
+
+// EstimateInputTokens implements translator.InputTokenEstimator.
+// Called by the streaming path to seed input_tokens in message_start before the
+// upstream usage chunk arrives (which only comes at the end of the stream).
+// vLLM and lmdeploy both populate real input_tokens in message_start; this brings
+// Olla's translation path in line with that behaviour.
+func (t *Translator) EstimateInputTokens(originalBodyBytes []byte) int {
+	var req AnthropicRequest
+	if err := json.Unmarshal(originalBodyBytes, &req); err != nil {
+		return 0
+	}
+	return estimateTokensFromRequest(&req)
+}
+
 // token estimation for claude code compatibility
 func (t *Translator) CountTokens(ctx context.Context, r *http.Request) (*translator.TokenCountResponse, error) {
 	// bounded read to prevent OOM attacks
@@ -42,10 +63,16 @@ func (t *Translator) CountTokens(ctx context.Context, r *http.Request) (*transla
 	tokenCount := estimateTokensFromRequest(&req)
 
 	return &translator.TokenCountResponse{
-		InputTokens:  tokenCount,
-		OutputTokens: 0, // zero output tokens for count endpoint
-		TotalTokens:  tokenCount,
+		InputTokens: tokenCount,
 	}, nil
+}
+
+// SerialiseCountTokens implements translator.TokenCountSerializer.
+// Returns only {"input_tokens":N} — the Anthropic spec for this endpoint does not
+// include output_tokens or total_tokens. Confirmed against vLLM, lmdeploy, bifrost,
+// and litellm reference implementations.
+func (t *Translator) SerialiseCountTokens(resp *translator.TokenCountResponse) ([]byte, error) {
+	return json.Marshal(countTokensWireResponse{InputTokens: resp.InputTokens})
 }
 
 // character-based token estimation
@@ -62,17 +89,35 @@ func estimateTokensFromRequest(req *AnthropicRequest) int {
 		totalChars += countMessageChars(&msg)
 	}
 
-	tokenCount := totalChars / 4
-	if tokenCount < 1 {
-		tokenCount = 1
+	// Claude Code sends 10-20k tokens of tool schemas per request; omitting tools
+	// causes a large systematic undercount that misseeds message_start input_tokens.
+	for i := range req.Tools {
+		totalChars += countToolDefinitionChars(&req.Tools[i])
 	}
+
+	tokenCount := max(totalChars/4, 1)
 
 	return tokenCount
 }
 
+// countToolDefinitionChars estimates character cost of a single tool definition.
+// Counts name + description + JSON-marshalled input schema, matching the chars/4 heuristic.
+func countToolDefinitionChars(tool *AnthropicTool) int {
+	if tool == nil {
+		return 0
+	}
+	n := len(tool.Name) + len(tool.Description)
+	if tool.InputSchema != nil {
+		if schemaJSON, err := json.Marshal(tool.InputSchema); err == nil {
+			n += len(schemaJSON)
+		}
+	}
+	return n
+}
+
 // system prompt char counting
 // handles string and content block formats
-func countSystemChars(system interface{}) int {
+func countSystemChars(system any) int {
 	totalChars := 0
 
 	_ = forEachSystemBlock(system, func(block ContentBlock) error {
@@ -92,7 +137,7 @@ func countSystemChars(system interface{}) int {
 // forEachSystemBlock iterates over system prompt content blocks regardless of input format.
 // This is a standalone version of the iterator that doesn't require a Translator instance.
 // Handles: string, []ContentBlock, *[]ContentBlock, []interface{}
-func forEachSystemBlock(system interface{}, fn func(block ContentBlock) error) error {
+func forEachSystemBlock(system any, fn func(block ContentBlock) error) error {
 	if system == nil {
 		return nil
 	}
@@ -127,7 +172,7 @@ func forEachSystemBlock(system interface{}, fn func(block ContentBlock) error) e
 		return nil
 	}
 
-	if systemBlocks, ok := system.([]interface{}); ok {
+	if systemBlocks, ok := system.([]any); ok {
 		for _, block := range systemBlocks {
 			if normalised, nok := normaliseContentBlock(block); nok {
 				if err := fn(*normalised); err != nil {
@@ -151,7 +196,7 @@ func countMessageChars(msg *AnthropicMessage) int {
 		// plain string content
 		totalChars += len(content)
 
-	case []interface{}:
+	case []any:
 		// untyped block arrays - normalise then count
 		for _, block := range content {
 			if normalised, ok := normaliseContentBlock(block); ok {
@@ -172,7 +217,7 @@ func countMessageChars(msg *AnthropicMessage) int {
 // normaliseContentBlock converts various content block representations to a typed ContentBlock.
 // This centralises the type conversion logic so character counting can work with a single type.
 // Returns the normalised block and true on success, or an empty block and false on failure.
-func normaliseContentBlock(block interface{}) (*ContentBlock, bool) {
+func normaliseContentBlock(block any) (*ContentBlock, bool) {
 	// already a typed ContentBlock pointer, return as-is
 	if typedBlock, ok := block.(*ContentBlock); ok {
 		return typedBlock, true
@@ -184,7 +229,7 @@ func normaliseContentBlock(block interface{}) (*ContentBlock, bool) {
 	}
 
 	// untyped map needs conversion to ContentBlock
-	blockMap, ok := block.(map[string]interface{})
+	blockMap, ok := block.(map[string]any)
 	if !ok {
 		return nil, false
 	}
@@ -203,7 +248,7 @@ func normaliseContentBlock(block interface{}) (*ContentBlock, bool) {
 
 	// extract input field for tool_use blocks
 	if input, exists := blockMap["input"]; exists {
-		if inputMap, iok := input.(map[string]interface{}); iok {
+		if inputMap, iok := input.(map[string]any); iok {
 			normalised.Input = inputMap
 		}
 	}
@@ -212,7 +257,7 @@ func normaliseContentBlock(block interface{}) (*ContentBlock, bool) {
 }
 
 // extractString safely extracts a string value from a map, returning empty string if not found or wrong type
-func extractString(m map[string]interface{}, key string) string {
+func extractString(m map[string]any, key string) string {
 	if val, ok := m[key].(string); ok {
 		return val
 	}
@@ -251,7 +296,7 @@ func countContentBlockChars(block *ContentBlock) int {
 
 // countToolResultContent handles the various content formats in tool_result blocks.
 // Content can be a string, []interface{}, []ContentBlock, or *[]ContentBlock.
-func countToolResultContent(content interface{}) int {
+func countToolResultContent(content any) int {
 	if content == nil {
 		return 0
 	}
@@ -261,7 +306,7 @@ func countToolResultContent(content interface{}) int {
 	}
 
 	// untyped block array
-	if contentArray, ok := content.([]interface{}); ok {
+	if contentArray, ok := content.([]any); ok {
 		totalChars := 0
 		for _, nestedBlock := range contentArray {
 			if normalized, ok := normaliseContentBlock(nestedBlock); ok {
@@ -296,7 +341,7 @@ func countToolResultContent(content interface{}) int {
 
 // countToolInput counts characters in tool input by marshalling to JSON.
 // Returns 0 if input is nil or marshalling fails.
-func countToolInput(input map[string]interface{}) int {
+func countToolInput(input map[string]any) int {
 	if input == nil {
 		return 0
 	}

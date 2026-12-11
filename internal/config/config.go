@@ -24,14 +24,10 @@ const (
 	DefaultAllHost           = "0.0.0.0" // local dev may use this
 	DefaultProxyProfile      = constants.ConfigurationProxyProfileAuto
 	DefaultProxyEngine       = "olla"
-	DefaultLoadBalancer      = "priority"
+	DefaultLoadBalancer      = "least-connections"
 	DefaultModelRegistryType = "memory"
 	DefaultDiscoveryType     = "static"
 )
-
-// ptrInt returns a pointer to the given int value.
-// Used for config fields where nil means "not set by the user".
-func ptrInt(v int) *int { return &v }
 
 var DefaultLocalNetworkTrustedCIDRs = []string{
 	"127.0.0.0/8",
@@ -76,15 +72,20 @@ func DefaultConfig() *Config {
 			},
 		},
 		Proxy: ProxyConfig{
-			Engine:            DefaultProxyEngine,
-			LoadBalancer:      DefaultLoadBalancer,
-			Profile:           DefaultProxyProfile,
-			StreamBufferSize:  8 * 1024, // 8KB
-			ConnectionTimeout: 30 * time.Second,
-			ResponseTimeout:   10 * time.Minute,
-			ReadTimeout:       120 * time.Second,
-			MaxRetries:        3,
-			RetryBackoff:      500 * time.Millisecond,
+			Engine:       DefaultProxyEngine,
+			LoadBalancer: DefaultLoadBalancer,
+			Profile:      DefaultProxyProfile,
+			// StreamBufferSize is deliberately left at zero here: each proxy
+			// engine defaults it differently (Olla 64KiB, Sherpa 8KiB) via its
+			// own zero-check further down the chain. Hardcoding a value here
+			// would defeat that - see factory.go's raw (zero-preserving) copy.
+			ConnectionTimeout: 60 * time.Second,
+			ResponseTimeout:   15 * time.Minute,
+			ReadTimeout:       10 * time.Minute,
+			// Zero, not the old 3 and 500ms: both are deprecated and unused, and a
+			// non-zero default would make "operator set it" undetectable for the
+			// startup warning.
+			Retry: RetryConfig{Enabled: true, NonIdempotent: true},
 			StickySessions: StickySessionConfig{
 				Enabled:         false,
 				IdleTTLSeconds:  600,
@@ -102,7 +103,7 @@ func DefaultConfig() *Config {
 						URL:            "http://localhost:11434",
 						Name:           "localhost",
 						Type:           "ollama",
-						Priority:       ptrInt(100),
+						Priority:       new(100),
 						HealthCheckURL: "/health",
 						ModelURL:       "/api/tags",
 						CheckInterval:  5 * time.Second,
@@ -131,16 +132,11 @@ func DefaultConfig() *Config {
 				},
 			},
 			Unification: UnificationConfig{
-				Enabled:  true,
-				CacheTTL: 10 * time.Minute,
-				CustomRules: []UnificationRuleConfig{
-					{
-						Platform: "ollama",
-						FamilyOverrides: map[string]string{
-							"phi4:*": "phi",
-						},
-					},
-				},
+				// Mirror config.yaml so a no-config-file run prunes on the same cadence
+				// as the shipped config. These are honoured by the unifier (via
+				// CreateWithConfig), so the values genuinely take effect.
+				StaleThreshold:  24 * time.Hour,
+				CleanupInterval: 10 * time.Minute,
 			},
 		},
 		Logging: LoggingConfig{
@@ -150,6 +146,20 @@ func DefaultConfig() *Config {
 		},
 		Engineering: EngineeringConfig{
 			ShowNerdStats: false,
+		},
+		Dashboard: DashboardConfig{
+			Enabled: true,
+			AccessPolicy: AccessPolicyConfig{
+				AllowedCIDRs: []string{"127.0.0.0/8", "::1/128"},
+				// "localhost" is a hostname, not an IP literal, so the
+				// auto-accept for IP-literal Hosts does not cover it. DefaultHost
+				// is itself "localhost", so a no-config-file startup (go install,
+				// curl installer) serving on 0.0.0.0 must not 403 its own default.
+				AllowedHosts: []string{"localhost"},
+			},
+			// Inert for now: the GateInternalAPI wrapping is not implemented yet.
+			// The field ships now so a later change needs no config migration.
+			GateInternalAPI: false,
 		},
 		Translators: TranslatorsConfig{
 			Anthropic: AnthropicTranslatorConfig{
@@ -179,6 +189,9 @@ func (c *Config) Validate() error {
 	if c.Proxy.LoadBalancer == "" {
 		return errors.New("proxy.load_balancer must not be empty (e.g. \"priority\")")
 	}
+	if c.Proxy.Retry.MaxAttempts < 0 {
+		return fmt.Errorf("proxy.retry.max_attempts must be >= 0 (0 = every eligible endpoint once), got %d", c.Proxy.Retry.MaxAttempts)
+	}
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be between 1 and 65535, got %d", c.Server.Port)
 	}
@@ -194,6 +207,10 @@ func (c *Config) Validate() error {
 		if md.Timeout <= 0 {
 			return errors.New("discovery.model_discovery.timeout must be > 0 when model discovery is enabled (prevents immediate context expiry)")
 		}
+		// Zero is valid (retry immediately); a negative value would only ever be a typo.
+		if md.RetryBackoff < 0 {
+			return errors.New("discovery.model_discovery.retry_backoff must be >= 0")
+		}
 	}
 
 	// A burst size of zero throttles all traffic immediately — warn rather than
@@ -208,6 +225,10 @@ func (c *Config) Validate() error {
 
 	if err := c.Server.Cors.Validate(); err != nil {
 		return fmt.Errorf("server.cors config invalid: %w", err)
+	}
+
+	if err := c.Dashboard.Validate(); err != nil {
+		return err
 	}
 
 	return nil
@@ -236,6 +257,9 @@ func Load(flagConfigFile ...string) (*Config, error) {
 			}
 			configLoaded = true
 			configFilename = path
+			// Lax decoding is kept so old configs still load; the unknown keys
+			// are surfaced to the operator instead of failing the load.
+			config.UnknownKeys = FindUnknownKeys(data)
 			// Cache any settings so we don't reparse etc
 			ApplyConfigCaches(config)
 			break
@@ -400,6 +424,21 @@ func applyEnvOverrides(config *Config) {
 			config.Proxy.StickySessions.Enabled = enabled
 		}
 	}
+	if val := os.Getenv("OLLA_PROXY_RETRY_ENABLED"); val != "" {
+		if enabled, err := strconv.ParseBool(val); err == nil {
+			config.Proxy.Retry.Enabled = enabled
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_RETRY_MAX_ATTEMPTS"); val != "" {
+		if n, err := strconv.Atoi(val); err == nil {
+			config.Proxy.Retry.MaxAttempts = n
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_RETRY_NON_IDEMPOTENT"); val != "" {
+		if allowed, err := strconv.ParseBool(val); err == nil {
+			config.Proxy.Retry.NonIdempotent = allowed
+		}
+	}
 	if val := os.Getenv("OLLA_LOGGING_LEVEL"); val != "" {
 		config.Logging.Level = val
 	}
@@ -416,16 +455,11 @@ func applyEnvOverrides(config *Config) {
 		config.ModelRegistry.Type = val
 	}
 
-	// Model unification configuration
+	// OLLA_MODEL_UNIFIER_ENABLED controls EnableUnifier, the real toggle. It
+	// used to also write into the now-deleted (dead) Unification.Enabled field.
 	if val := os.Getenv("OLLA_MODEL_UNIFIER_ENABLED"); val != "" {
 		if enabled, err := strconv.ParseBool(val); err == nil {
 			config.ModelRegistry.EnableUnifier = enabled
-			config.ModelRegistry.Unification.Enabled = enabled
-		}
-	}
-	if val := os.Getenv("OLLA_MODEL_UNIFIER_CACHE_TTL"); val != "" {
-		if ttl, err := time.ParseDuration(val); err == nil {
-			config.ModelRegistry.Unification.CacheTTL = ttl
 		}
 	}
 

@@ -2,18 +2,21 @@ package discovery
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/thushan/olla/internal/core/constants"
 
 	"github.com/thushan/olla/internal/version"
 
+	"github.com/thushan/olla/internal/adapter/factory"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/logger"
@@ -27,7 +30,6 @@ const (
 
 	DefaultMaxIdleConnections        = 10
 	DefaultIdleConnTimeout           = 60 * time.Second
-	DefaultDisableCompression        = false
 	DefaultMaxIdleConnectionsPerHost = 5
 )
 
@@ -40,6 +42,10 @@ type HTTPModelDiscoveryClient struct {
 	mu             sync.RWMutex
 }
 
+// NewHTTPModelDiscoveryClient uses httpClient verbatim. Discovery sends the
+// endpoint's auth and custom headers, so production callers must build the
+// client with factory.NewBackendHTTPClient (no environment proxy, no
+// cross-origin redirects).
 func NewHTTPModelDiscoveryClient(profileFactory *profile.Factory, logger logger.StyledLogger, httpClient *http.Client) *HTTPModelDiscoveryClient {
 	return &HTTPModelDiscoveryClient{
 		httpClient:     httpClient,
@@ -53,15 +59,12 @@ func NewHTTPModelDiscoveryClient(profileFactory *profile.Factory, logger logger.
 
 func NewHTTPModelDiscoveryClientWithDefaults(profileFactory *profile.Factory, logger logger.StyledLogger) *HTTPModelDiscoveryClient {
 	return &HTTPModelDiscoveryClient{
-		httpClient: &http.Client{
-			Timeout: DefaultTimeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        DefaultMaxIdleConnections,
-				IdleConnTimeout:     DefaultIdleConnTimeout,
-				DisableCompression:  DefaultDisableCompression,
-				MaxIdleConnsPerHost: DefaultMaxIdleConnectionsPerHost,
-			},
-		},
+		httpClient: factory.NewBackendHTTPClient(factory.BackendClientOptions{
+			Timeout:             DefaultTimeout,
+			MaxIdleConns:        DefaultMaxIdleConnections,
+			IdleConnTimeout:     DefaultIdleConnTimeout,
+			MaxIdleConnsPerHost: DefaultMaxIdleConnectionsPerHost,
+		}),
 		profileFactory: profileFactory,
 		logger:         logger,
 		metrics: DiscoveryMetrics{
@@ -70,7 +73,12 @@ func NewHTTPModelDiscoveryClientWithDefaults(profileFactory *profile.Factory, lo
 	}
 }
 
-func (c *HTTPModelDiscoveryClient) DiscoverModels(ctx context.Context, endpoint *domain.Endpoint) ([]*domain.ModelInfo, error) {
+func (c *HTTPModelDiscoveryClient) DiscoverModels(ctx context.Context, endpoint *domain.Endpoint) (models []*domain.ModelInfo, err error) {
+	defer func() {
+		if err != nil {
+			c.recordError(endpoint.URLString)
+		}
+	}()
 	startTime := time.Now()
 
 	c.updateMetrics(func(m *DiscoveryMetrics) {
@@ -84,7 +92,6 @@ func (c *HTTPModelDiscoveryClient) DiscoverModels(ctx context.Context, endpoint 
 
 	platformProfile, err := c.profileFactory.GetProfile(profileType)
 	if err != nil {
-		c.recordError(endpoint.URLString)
 		return nil, NewDiscoveryError(endpoint.URLString, profileType, "get_profile", 0, time.Since(startTime), err)
 	}
 
@@ -101,6 +108,8 @@ func (c *HTTPModelDiscoveryClient) discoverWithAutoDetection(ctx context.Context
 		domain.ProfileLlamaCpp,
 		domain.ProfileLmStudio,
 		domain.ProfileVLLM,
+		domain.ProfileRapidMLX,
+		domain.ProfileOMLX,             // Apple Silicon only; tried after other common servers
 		domain.ProfileOpenAICompatible, /* last ditch effort */
 	}
 
@@ -118,21 +127,13 @@ func (c *HTTPModelDiscoveryClient) discoverWithAutoDetection(ctx context.Context
 			return models, nil
 		}
 
-		// Continue to next profile unless it's a non-recoverable parsing error
-		var discErr *DiscoveryError
-		if errors.As(err, &discErr) {
-			// Stop only on parse errors, continue on HTTP errors (different endpoints)
-			// we can't really do much if there's parsing errors
-			var parseError *ParseError
-			if errors.As(discErr.Err, &parseError) {
-				lastErr = err
-				break
-			}
+		if ctx.Err() != nil {
+			return nil, err
 		}
+
 		lastErr = err
 	}
 
-	c.recordError(endpoint.URLString)
 	return nil, NewDiscoveryError(endpoint.URLString, domain.ProfileAuto, "auto_detect", 0, time.Since(startTime), lastErr)
 }
 
@@ -197,16 +198,26 @@ func (c *HTTPModelDiscoveryClient) discoverWithProfile(ctx context.Context, endp
 	}
 
 	// Limit response size to prevent memory issues
-	limitedReader := io.LimitReader(resp.Body, MaxResponseSize)
+	limitedReader := io.LimitReader(resp.Body, MaxResponseSize+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return nil, NewDiscoveryError(endpoint.URLString, platformProfile.GetName(), "read_response", resp.StatusCode, duration, err)
 	}
 
+	if len(body) > MaxResponseSize {
+		return nil, NewDiscoveryError(discoveryURL, platformProfile.GetName(), "read_response", resp.StatusCode, duration, fmt.Errorf("model response exceeds %d bytes: %w", MaxResponseSize, ErrResponseTooLarge))
+	}
+
+	if endpoint.Type == "" || endpoint.Type == domain.ProfileAuto {
+		if aerr := checkAutoDetectShape(body, platformProfile.GetName()); aerr != nil {
+			return nil, NewDiscoveryError(discoveryURL, platformProfile.GetName(), "auto_detect", resp.StatusCode, duration, aerr)
+		}
+	}
+
 	models, err := platformProfile.ParseModelsResponse(body)
 	if err != nil {
 		// Include the actual discovery URL in the error for debugging
-		return nil, NewDiscoveryError(discoveryURL, platformProfile.GetName(), "parse_response", resp.StatusCode, duration, err)
+		return nil, NewDiscoveryError(discoveryURL, platformProfile.GetName(), "parse_response", resp.StatusCode, duration, &ParseError{Format: platformProfile.GetName(), Err: err})
 	}
 
 	c.updateMetrics(func(m *DiscoveryMetrics) {
@@ -224,6 +235,69 @@ func (c *HTTPModelDiscoveryClient) discoverWithProfile(ctx context.Context, endp
 	})
 
 	return models, nil
+}
+
+// checkAutoDetectShape stops a candidate winning auto-detection on a response that is not
+// really its own. The parsers tolerate any JSON, so without this an unrelated envelope would
+// be accepted as an empty model list. Ollama and LM Studio must have their own envelope; the
+// OpenAI look-alikes share one shape, so they must also identify themselves via owned_by.
+func checkAutoDetectShape(body []byte, profileName string) error {
+	switch profileName {
+	case domain.ProfileOllama:
+		// llama.cpp's /v1/models also carries a top-level `models` array (an Ollama-style
+		// compat block) next to its OpenAI `data` envelope. /api/tags never has `data`, so
+		// its presence means the body is an OpenAI-style server, not Ollama.
+		if !gjson.GetBytes(body, "models").IsArray() || gjson.GetBytes(body, "data").IsArray() {
+			return fmt.Errorf("model response is not in %s format", profileName)
+		}
+	case domain.ProfileLmStudio:
+		if !isLMStudioModelList(body) {
+			return fmt.Errorf("model response is not in %s format", profileName)
+		}
+	case domain.ProfileLlamaCpp, domain.ProfileVLLM, domain.ProfileRapidMLX, domain.ProfileOMLX:
+		if !hasModelOwner(body, profileName) {
+			return fmt.Errorf("model response does not identify %s", profileName)
+		}
+	}
+	return nil
+}
+
+// lmStudioFields are model fields only LM Studio's /api/v0/models emits.
+var lmStudioFields = []string{"type", "state", "arch"}
+
+// isLMStudioModelList accepts LM Studio's /api/v0/models shape: a `data` array whose models
+// carry its own `type`, `state` or `arch` fields. Plain OpenAI envelopes (vLLM, Rapid-MLX, oMLX,
+// generic) have none of them, and used to win here and lose their context metadata. An empty list
+// is accepted as before since it gives no evidence either way.
+func isLMStudioModelList(body []byte) bool {
+	data := gjson.GetBytes(body, "data")
+	if !data.IsArray() {
+		return false
+	}
+	models := data.Array()
+	if len(models) == 0 {
+		return true
+	}
+	for _, model := range models {
+		if model.Get("id").String() == "" {
+			continue
+		}
+		for _, field := range lmStudioFields {
+			if model.Get(field).String() != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasModelOwner(body []byte, owner string) bool {
+	for _, model := range gjson.GetBytes(body, "data").Array() {
+		if model.Get("id").String() != "" && model.Get("owned_by").String() == owner {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *HTTPModelDiscoveryClient) HealthCheck(ctx context.Context, endpoint *domain.Endpoint) error {
@@ -253,9 +327,7 @@ func (c *HTTPModelDiscoveryClient) GetMetrics() DiscoveryMetrics {
 	defer c.mu.RUnlock()
 
 	errorsByEndpoint := make(map[string]int64, len(c.metrics.ErrorsByEndpoint))
-	for k, v := range c.metrics.ErrorsByEndpoint {
-		errorsByEndpoint[k] = v
-	}
+	maps.Copy(errorsByEndpoint, c.metrics.ErrorsByEndpoint)
 
 	return DiscoveryMetrics{
 		TotalDiscoveries:   atomic.LoadInt64(&c.metrics.TotalDiscoveries),

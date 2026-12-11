@@ -40,14 +40,21 @@ func (a *Application) createProviderProfile(providerType string) *domain.Request
 				}
 			}
 		} else {
-			// Tests get a minimal set without full profile loading
-			profile.AddSupportedProfile(constants.ProviderTypeOpenAI)
-			profile.AddSupportedProfile(constants.ProviderTypeVLLM)
-			profile.AddSupportedProfile(constants.ProviderTypeLemonade)
+			// Test/static fallback: sourced from staticSupportedProviders
+			// (handler_common.go), the single source of truth shared with
+			// isProviderSupported's fallback and getStaticProviders
+			// (server_routes.go).
+			for _, p := range staticSupportedProviders {
+				profile.AddSupportedProfile(p)
+			}
 		}
 	} else {
-		// Non-OpenAI providers only route to their specific backend type
+		// Non-OpenAI providers only route to their specific backend type - this
+		// is a hard boundary, not a compatibility hint, so filterEndpointsByProfile
+		// must not silently widen to other types if none match (issue: cross-type
+		// leak during a same-type outage).
 		profile.AddSupportedProfile(providerType)
+		profile.FailClosedOnNoMatch = true
 	}
 
 	return profile
@@ -79,11 +86,11 @@ func (a *Application) providerProxyHandler(w http.ResponseWriter, r *http.Reques
 
 	// The proxy needs to know which prefix to strip before forwarding.
 	// We must use the RAW (pre-normalisation) path segment as the strip prefix so
-	// that alias spellings like /olla/lmstudio/ strip correctly — using the
+	// that alias spellings like /olla/lmstudio/ strip correctly. Using the
 	// normalised name (lm-studio) would produce a non-matching prefix and forward
 	// the full /olla/lmstudio/... path to the backend, causing a 404.
 	providerPrefix := getRawProviderPrefix(r.URL.Path)
-	ctx = context.WithValue(ctx, constants.ContextRoutePrefixKey, providerPrefix)
+	ctx = constants.WithRoutePrefix(ctx, providerPrefix)
 	r = r.WithContext(ctx)
 
 	ctx, r = a.setupRequestContext(r, pr.stats)
@@ -93,7 +100,7 @@ func (a *Application) providerProxyHandler(w http.ResponseWriter, r *http.Reques
 	// is populated; inject into context before endpoint selection so the sticky
 	// balancer wrapper observes the key during Select(). Mirrors proxyHandler.
 	if a.Config.Proxy.StickySessions.Enabled {
-		ctx, r, _ = a.injectStickyKey(ctx, r, pr.model)
+		ctx, r, _ = a.injectStickyKey(ctx, r, a.stickyModelName(pr.model))
 	}
 
 	endpoints, err := a.getProviderEndpoints(ctx, providerType, pr)
@@ -102,21 +109,7 @@ func (a *Application) providerProxyHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if len(endpoints) == 0 {
-		http.Error(w, fmt.Sprintf("No %s endpoints available", providerType), http.StatusNotFound)
-		return
-	}
-
-	// Update request path to the target path (strip provider prefix)
-	r.URL.Path = pr.targetPath
-
-	a.logRequestStart(pr, len(endpoints))
-	err = a.executeProxyRequest(ctx, w, r, endpoints, pr)
-	a.logRequestResult(pr, err)
-
-	if err != nil {
-		a.handleProxyError(w, err)
-	}
+	a.dispatchToEndpoints(ctx, w, r, pr, endpoints, providerType)
 }
 
 // getProviderEndpoints returns only endpoints matching the requested provider type.
@@ -133,7 +126,33 @@ func (a *Application) getProviderEndpoints(ctx context.Context, providerType str
 	providerProfile := a.createProviderProfile(providerType)
 	providerProfile.Path = pr.targetPath
 
+	// Record the provider boundary so the capability refusal judges only hosts the route can reach.
+	if pr.profile != nil {
+		pr.profile.ProviderScope = providerProfile.SupportedBy
+	}
+
 	providerEndpoints := a.filterEndpointsByProfile(endpoints, providerProfile, pr.requestLogger)
+
+	if providerProfile.FailClosedOnNoMatch && len(providerEndpoints) == 0 {
+		// The provider-type filter itself found nothing - short-circuit before
+		// the second filterEndpointsByProfile call below (pr.profile, the
+		// inspector-derived profile) can reach its stage-3 model-routing pass
+		// on an already-empty list. GetRoutableEndpointsForModel consults the
+		// model registry's global endpoint view, independent of the (known
+		// empty) list passed in, and can attach a 503 model_unavailable
+		// RoutingDecision to pr.profile even though the model IS available -
+		// just on a different provider type. writeNoRoutableEndpoints prefers
+		// that decision's status/message over its own provider-type 404,
+		// which would silently mask a same-type outage as "model not found"
+		// instead of "no <type> endpoints available".
+		//
+		// The one decision allowed through is capability_unavailable: a model-less
+		// request whose only capable hosts are down is an outage, not a missing provider.
+		if refusal := a.capabilityRefusal(pr.profile, pr.requestLogger); refusal != nil {
+			pr.profile.RoutingDecision = refusal
+		}
+		return providerEndpoints, nil
+	}
 
 	// If the request has specific requirements (e.g., needs vision support),
 	// apply those filters on top of the provider constraint
@@ -221,7 +240,7 @@ func (a *Application) getProviderModels(ctx context.Context, providerType string
 
 // convertModelsToProviderFormat handles the final transformation step for model listings,
 // converting our internal UnifiedModel format to whatever the client expects (Ollama, OpenAI, etc.)
-func (a *Application) convertModelsToProviderFormat(models []*domain.UnifiedModel, format string) (interface{}, error) {
+func (a *Application) convertModelsToProviderFormat(models []*domain.UnifiedModel, format string) (any, error) {
 	converter, err := a.converterFactory.GetConverter(format)
 	if err != nil {
 		return nil, fmt.Errorf("unsupported format: %w", err)

@@ -24,9 +24,8 @@ type LifecycleUnifier struct {
 	discoveryClient DiscoveryClient
 	logger          logger.StyledLogger
 
-	cleanupCtx       context.Context
-	endpointManager  *EndpointManager
-	stateTransitions chan domain.StateTransition
+	cleanupCtx      context.Context
+	endpointManager *EndpointManager
 
 	cleanupCancel context.CancelFunc
 	config        Config
@@ -40,11 +39,10 @@ func NewLifecycleUnifier(config Config, logger logger.StyledLogger) ports.ModelU
 	}
 
 	return &LifecycleUnifier{
-		unifier:          NewDefaultUnifier(),
-		endpointManager:  NewEndpointManager(config, logger),
-		config:           config,
-		logger:           logger,
-		stateTransitions: make(chan domain.StateTransition, 100),
+		unifier:         NewDefaultUnifier(),
+		endpointManager: NewEndpointManager(config, logger),
+		config:          config,
+		logger:          logger,
 	}
 }
 
@@ -62,11 +60,6 @@ func (u *LifecycleUnifier) Start(ctx context.Context) error {
 	if u.config.EnableBackgroundCleanup {
 		u.cleanupWg.Add(1)
 		go u.cleanupRoutine()
-	}
-
-	if u.config.EnableStateTransitionLogging {
-		u.cleanupWg.Add(1)
-		go u.stateTransitionLogger()
 	}
 
 	u.logger.Info("Lifecycle unifier started",
@@ -102,7 +95,6 @@ func (u *LifecycleUnifier) Stop(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	close(u.stateTransitions)
 	return nil
 }
 
@@ -135,15 +127,35 @@ func (u *LifecycleUnifier) updateEndpointStates(models []*domain.UnifiedModel, e
 		return
 	}
 
-	// Models from UnifyModels are fresh instances, safe to modify
-	for _, model := range models {
+	// UnifyModels returns the store's live immutable pointers, which lock-free
+	// readers may hold. Decorate private clones and swap them into the result
+	// rather than writing through the shared pointers.
+	for idx, model := range models {
+		var clone *domain.UnifiedModel
 		for i := range model.SourceEndpoints {
-			if model.SourceEndpoints[i].EndpointURL == endpointURL {
-				model.SourceEndpoints[i].StateInfo = stateInfo
-				model.SourceEndpoints[i].LastStateCheck = time.Now()
+			if model.SourceEndpoints[i].EndpointURL != endpointURL {
+				continue
+			}
+			if clone == nil {
+				clone = model.Clone()
+			}
+			clone.SourceEndpoints[i].StateInfo = stateInfo
+			clone.SourceEndpoints[i].LastStateCheck = time.Now()
+		}
+		if clone != nil {
+			models[idx] = clone
+			// persist the decoration: later lookups and discovery cycles read the catalogue
+			if p, ok := u.unifier.(modelPublisher); ok {
+				p.publishModel(clone)
 			}
 		}
 	}
+}
+
+// modelPublisher is implemented by unifiers that can swap a replacement record
+// into their catalogue; the clone passed in must not be touched afterwards.
+type modelPublisher interface {
+	publishModel(model *domain.UnifiedModel)
 }
 
 func (u *LifecycleUnifier) cleanupRoutine() {
@@ -181,48 +193,6 @@ func (u *LifecycleUnifier) performCleanup() {
 	u.endpointManager.CleanupOrphaned(activeEndpoints)
 }
 
-func (u *LifecycleUnifier) stateTransitionLogger() {
-	defer u.cleanupWg.Done()
-
-	for {
-		select {
-		case <-u.cleanupCtx.Done():
-			return
-		case transition, ok := <-u.stateTransitions:
-			if !ok {
-				return
-			}
-			if transition.Error != nil {
-				u.logger.Warn("State transition",
-					"from", transition.From,
-					"to", transition.To,
-					"reason", transition.Reason,
-					"error", transition.Error)
-			} else {
-				u.logger.Debug("State transition",
-					"from", transition.From,
-					"to", transition.To,
-					"reason", transition.Reason)
-			}
-		}
-	}
-}
-
-func (u *LifecycleUnifier) recordStateTransition(from, to, reason string, err error) {
-	transition := domain.StateTransition{
-		From:      from,
-		To:        to,
-		Timestamp: time.Now(),
-		Reason:    reason,
-		Error:     err,
-	}
-
-	select {
-	case u.stateTransitions <- transition:
-	default:
-	}
-}
-
 func (u *LifecycleUnifier) UnifyModel(ctx context.Context, sourceModel *domain.ModelInfo, endpoint *domain.Endpoint) (*domain.UnifiedModel, error) {
 	models := []*domain.ModelInfo{sourceModel}
 	unified, err := u.UnifyModels(ctx, models, endpoint)
@@ -257,10 +227,6 @@ func (u *LifecycleUnifier) GetAliases(ctx context.Context, unifiedID string) ([]
 	return u.unifier.GetAliases(ctx, unifiedID)
 }
 
-func (u *LifecycleUnifier) RegisterCustomRule(platformType string, rule ports.UnificationRule) error {
-	return u.unifier.RegisterCustomRule(platformType, rule)
-}
-
 func (u *LifecycleUnifier) GetStats() domain.UnificationStats {
 	return u.unifier.GetStats()
 }
@@ -274,7 +240,7 @@ func (u *LifecycleUnifier) Clear(ctx context.Context) error {
 		return err
 	}
 
-	u.endpointManager = NewEndpointManager(u.config, u.logger)
+	u.endpointManager.Reset()
 
 	return nil
 }
