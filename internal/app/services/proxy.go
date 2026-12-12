@@ -87,7 +87,7 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 	}
 
 	// Create load balancer
-	balancerFactory := balancer.NewFactory(s.statsCollector)
+	balancerFactory := balancer.NewFactory(s.statsCollector, balancer.WithPriorityBusyThreshold(s.config.PriorityBusyThreshold))
 	var err error
 	s.loadBalancer, err = balancerFactory.Create(s.config.LoadBalancer)
 	if err != nil {

@@ -189,6 +189,9 @@ func (c *Config) Validate() error {
 	if c.Proxy.LoadBalancer == "" {
 		return errors.New("proxy.load_balancer must not be empty (e.g. \"priority\")")
 	}
+	if c.Proxy.PriorityBusyThreshold < 0 {
+		return fmt.Errorf("proxy.priority_busy_threshold must be >= 0, got %d", c.Proxy.PriorityBusyThreshold)
+	}
 	if c.Proxy.Retry.MaxAttempts < 0 {
 		return fmt.Errorf("proxy.retry.max_attempts must be >= 0 (0 = every eligible endpoint once), got %d", c.Proxy.Retry.MaxAttempts)
 	}
@@ -415,6 +418,11 @@ func applyEnvOverrides(config *Config) {
 	}
 	if val := os.Getenv("OLLA_PROXY_LOAD_BALANCER"); val != "" {
 		config.Proxy.LoadBalancer = val
+	}
+	if val := os.Getenv("OLLA_PROXY_PRIORITY_BUSY_THRESHOLD"); val != "" {
+		if n, err := strconv.Atoi(val); err == nil {
+			config.Proxy.PriorityBusyThreshold = n
+		}
 	}
 	if val := os.Getenv("OLLA_PROXY_PROFILE"); val != "" {
 		config.Proxy.Profile = val

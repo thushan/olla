@@ -519,3 +519,115 @@ func createPriorityEndpoint(name string, port int, status domain.EndpointStatus,
 		CheckTimeout:         2 * time.Second,
 	}
 }
+
+func TestPrioritySelector_BusyThreshold(t *testing.T) {
+	tests := []struct {
+		name                 string
+		threshold            int
+		primaryConnections   int
+		secondaryConnections int
+		want                 string
+	}{
+		{"busy primary spills to idle secondary", 1, 1, 0, "secondary"},
+		{"idle primary remains preferred", 1, 0, 0, "primary"},
+		{"disabled preserves strict priority", 0, 1, 0, "primary"},
+		{"below threshold stays on primary", 2, 1, 0, "primary"},
+		{"at threshold spills to secondary", 2, 2, 1, "secondary"},
+		{"all busy falls back to highest priority", 1, 1, 1, "primary"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			collector := NewTestStatsCollector()
+			selector := NewPrioritySelector(collector, WithPriorityBusyThreshold(tt.threshold))
+			primary := createPriorityEndpoint("primary", 11434, domain.StatusHealthy, 200)
+			secondary := createPriorityEndpoint("secondary", 11435, domain.StatusHealthy, 100)
+			for range tt.primaryConnections {
+				selector.IncrementConnections(primary)
+			}
+			for range tt.secondaryConnections {
+				selector.IncrementConnections(secondary)
+			}
+			endpoints := []*domain.Endpoint{secondary, primary}
+			got, err := selector.Select(t.Context(), endpoints)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Name != tt.want {
+				t.Errorf("selected %s, want %s", got.Name, tt.want)
+			}
+			if endpoints[0] != secondary || endpoints[1] != primary {
+				t.Fatal("selection reordered its input")
+			}
+		})
+	}
+}
+
+func TestPrioritySelector_BusyThreshold_TiedTierAndRecovery(t *testing.T) {
+	selector := NewPrioritySelector(NewTestStatsCollector(), WithPriorityBusyThreshold(1))
+	busy := createPriorityEndpoint("busy", 11434, domain.StatusHealthy, 200)
+	peer := createPriorityEndpoint("peer", 11435, domain.StatusHealthy, 200)
+	backup := createPriorityEndpoint("backup", 11436, domain.StatusHealthy, 100)
+	offline := createPriorityEndpoint("offline", 11437, domain.StatusOffline, 300)
+	selector.IncrementConnections(busy)
+	endpoints := []*domain.Endpoint{busy, backup, offline, peer}
+	for range 20 {
+		selected, err := selector.Select(t.Context(), endpoints)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if selected != peer {
+			t.Fatalf("selected %s, want available same-tier peer", selected.Name)
+		}
+	}
+	selector.IncrementConnections(peer)
+	selected, err := selector.Select(t.Context(), endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != backup {
+		t.Fatalf("selected %s, want backup", selected.Name)
+	}
+	selector.DecrementConnections(busy)
+	selected, err = selector.Select(t.Context(), endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != busy {
+		t.Fatalf("selected %s after release, want primary", selected.Name)
+	}
+}
+
+func TestPrioritySelector_BusyThreshold_StickyPinsRemain(t *testing.T) {
+	inner := NewPrioritySelector(NewTestStatsCollector(), WithPriorityBusyThreshold(1))
+	wrapper := NewStickySessionWrapper(inner, defaultStickyConfig())
+	wrapper.Start()
+	t.Cleanup(wrapper.Stop)
+	primary := createPriorityEndpoint("primary", 11434, domain.StatusHealthy, 200)
+	secondary := createPriorityEndpoint("secondary", 11435, domain.StatusHealthy, 100)
+	endpoints := []*domain.Endpoint{primary, secondary}
+	existing, _ := injectKey(t.Context(), "existing:model", "session_header")
+	selected, err := wrapper.Select(existing, endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != primary {
+		t.Fatal("first pin did not choose primary")
+	}
+	wrapper.IncrementConnections(primary)
+	selected, err = wrapper.Select(existing, endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != primary {
+		t.Fatal("busy threshold moved an existing pin")
+	}
+	fresh, _ := injectKey(t.Context(), "fresh:model", "session_header")
+	selected, err = wrapper.Select(fresh, endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != secondary {
+		t.Fatal("new pin did not use idle secondary")
+	}
+	wrapper.DecrementConnections(primary)
+}
