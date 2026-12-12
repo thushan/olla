@@ -70,6 +70,37 @@ discovery:
         priority: 50   # Last resort
 ```
 
+#### Spill over when a priority tier is busy
+
+By default, priority selection keeps sending requests to the highest-priority
+routable tier, even while it is processing other requests. To use spare capacity
+on a lower-priority backend, set a positive busy threshold:
+
+```yaml
+proxy:
+  load_balancer: "priority"
+  priority_busy_threshold: 1
+```
+
+With `1`, a new request prefers the highest-priority tier containing an endpoint
+with no active requests. With `2`, an endpoint stays eligible until Olla tracks two
+active requests on it. Available endpoints in a tied tier retain the usual
+status-weighted selection. When a request finishes, that endpoint is eligible
+again. If every compatible routable endpoint meets the threshold, selection falls
+back to normal priority routing, so the setting does not reject requests.
+
+The default `0` disables this behaviour. The environment override is
+`OLLA_PROXY_PRIORITY_BUSY_THRESHOLD`. Negative values are rejected. Other load
+balancer strategies ignore this setting.
+
+Counts include only requests currently proxied by this Olla process, including
+open streams. They do not measure a backend's own queue, external clients, model
+residency or GPU utilisation. Selection and connection accounting are separate,
+so simultaneous requests may exceed the threshold: this is a routing preference,
+not a concurrency limit. Existing sticky-session pins keep their endpoint; the
+threshold applies when the priority selector chooses an endpoint for a new pin
+or an unpinned request.
+
 ### Round Robin
 
 Distributes requests evenly across all healthy endpoints in sequence.

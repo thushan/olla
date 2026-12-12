@@ -230,6 +230,7 @@ proxy:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `retry.enabled` | boolean | `true` | `false` makes every request a single attempt with no failover |
+| `priority_busy_threshold` | integer | `0` | Priority balancer only: prefer endpoints with fewer active requests than this threshold. `0` preserves strict priority; all-busy falls back to strict priority. Best-effort routing, not an admission limit; existing sticky pins remain on their endpoint. Negative values are rejected |
 | `retry.max_attempts` | integer | `0` | Attempts per request, counting the first. `0` tries every eligible endpoint once; `N` caps it at `N` (never more than the eligible endpoints). Negative values are rejected at startup and by `--validate-config` |
 | `retry.non_idempotent` | boolean | `true` | When `false`, a POST, PATCH or DELETE is not replayed on another endpoint after a connection failure; GET, HEAD and OPTIONS still are |
 
@@ -892,6 +893,7 @@ These control startup behaviour and are read before the YAML config is loaded.
 |---|---|---|
 | `OLLA_PROXY_ENGINE` | `proxy.engine` | `olla` (default) or `sherpa`. |
 | `OLLA_PROXY_PROFILE` | `proxy.profile` | `auto`, `streaming`, `standard`. |
+| `OLLA_PROXY_PRIORITY_BUSY_THRESHOLD` | `proxy.priority_busy_threshold` | Non-negative integer; `0` disables priority spillover. |
 | `OLLA_PROXY_LOAD_BALANCER` | `proxy.load_balancer` | `least-connections` (default), `priority`, `round-robin`. |
 | `OLLA_PROXY_RESPONSE_TIMEOUT` | `proxy.response_timeout` | Go duration string. |
 | `OLLA_PROXY_READ_TIMEOUT` | `proxy.read_timeout` | Go duration string. |

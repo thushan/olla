@@ -261,7 +261,8 @@ type ProxyConfig struct {
 	TLSHandshakeTimeout   time.Duration        `yaml:"tls_handshake_timeout"`
 	RetryBackoff          time.Duration        `yaml:"retry_backoff"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
 	StreamBufferSize      int                  `yaml:"stream_buffer_size"`
-	MaxRetries            int                  `yaml:"max_retries"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
+	PriorityBusyThreshold int                  `yaml:"priority_busy_threshold"` // 0 = strict priority; positive = spill over at this many active connections
+	MaxRetries            int                  `yaml:"max_retries"`             // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
 	Retry                 RetryConfig          `yaml:"retry"`
 }
 

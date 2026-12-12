@@ -5,6 +5,9 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -1599,4 +1602,38 @@ func TestEnvOverride_ModelUnifierEnabled(t *testing.T) {
 	if cfg.ModelRegistry.EnableUnifier {
 		t.Error("OLLA_MODEL_UNIFIER_ENABLED=false did not flip ModelRegistry.EnableUnifier")
 	}
+}
+
+func TestProxyPriorityBusyThreshold(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml string
+		want       int
+		invalid    bool
+	}{
+		{name: "default", yaml: "server:\n  port: 40114\n", want: 0},
+		{name: "enabled", yaml: "proxy:\n  priority_busy_threshold: 1\n", want: 1},
+		{name: "capacity", yaml: "proxy:\n  priority_busy_threshold: 4\n", want: 4},
+		{name: "negative", yaml: "proxy:\n  priority_busy_threshold: -1\n", invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadRetryYAML(t, tt.yaml)
+			if tt.invalid {
+				require.ErrorContains(t, err, "proxy.priority_busy_threshold")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.Proxy.PriorityBusyThreshold)
+			assert.Empty(t, cfg.UnknownKeys)
+		})
+	}
+}
+
+func TestProxyPriorityBusyThreshold_EnvOverride(t *testing.T) {
+	t.Setenv("OLLA_PROXY_PRIORITY_BUSY_THRESHOLD", "2")
+	cfg, err := loadRetryYAML(t, "proxy:\n  priority_busy_threshold: 1\n")
+	require.NoError(t, err)
+	assert.Equal(t, 2, cfg.Proxy.PriorityBusyThreshold)
+	t.Setenv("OLLA_PROXY_PRIORITY_BUSY_THRESHOLD", "-1")
+	_, err = loadRetryYAML(t, "proxy:\n  priority_busy_threshold: 1\n")
+	require.ErrorContains(t, err, "proxy.priority_busy_threshold")
 }

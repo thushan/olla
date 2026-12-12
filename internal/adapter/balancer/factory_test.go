@@ -258,3 +258,22 @@ func (m *mockEndpointSelector) DecrementConnections(endpoint *domain.Endpoint) {
 		m.statsCollector.RecordConnection(endpoint, -1)
 	}
 }
+
+func TestFactory_PriorityBusyThreshold(t *testing.T) {
+	collector := NewTestStatsCollector()
+	factory := NewFactory(collector, WithPriorityBusyThreshold(1))
+	selector, err := factory.Create(DefaultBalancerPriority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := createPriorityEndpoint("primary", 11434, domain.StatusHealthy, 200)
+	secondary := createPriorityEndpoint("secondary", 11435, domain.StatusHealthy, 100)
+	selector.IncrementConnections(primary)
+	got, err := selector.Select(t.Context(), []*domain.Endpoint{primary, secondary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != secondary {
+		t.Fatalf("selected %s, want secondary", got.Name)
+	}
+}

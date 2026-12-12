@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"fmt"
 	"net/url"
 	"sync"
 	"testing"
@@ -611,5 +612,57 @@ func TestRecordRateLimitedIP_ConcurrentRace(t *testing.T) {
 	stats := collector.GetSecurityStats()
 	if stats.UniqueRateLimitedIPs > MaxUniqueRateLimitedIPs {
 		t.Errorf("map size %d exceeds cap %d under concurrent load", stats.UniqueRateLimitedIPs, MaxUniqueRateLimitedIPs)
+	}
+}
+
+func TestCollector_CleanupPreservesLiveConnections(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	active := createTestEndpoint("http://localhost:8080", "active")
+	collector.RecordConnection(active, 2)
+	for i := range MaxTrackedEndpoints {
+		ep := createTestEndpoint(fmt.Sprintf("http://localhost:%d", 9000+i), "idle")
+		collector.RecordRequest(ep, StatusSuccess, time.Millisecond, 10)
+	}
+
+	now := time.Now()
+	collector.cleanup(now.UnixNano())
+	if got := collector.GetConnectionCount(active.URLString); got != 2 {
+		t.Errorf("after capacity cleanup: got %d active connections, want 2", got)
+	}
+	if got := len(collector.GetEndpointStats()); got != MaxTrackedEndpoints {
+		t.Errorf("after capacity cleanup: got %d endpoints, want %d", got, MaxTrackedEndpoints)
+	}
+
+	collector.RecordConnection(active, -1)
+	expired := now.Add(EndpointTTL + time.Second).UnixNano()
+	collector.cleanup(expired)
+	if got := collector.GetConnectionStats(); len(got) != 1 || got[active.URLString] != 1 {
+		t.Errorf("after expiry: got %v, want only the remaining connection", got)
+	}
+
+	collector.RecordConnection(active, -1)
+	collector.cleanup(expired)
+	if got := collector.GetEndpointStats(); len(got) != 0 {
+		t.Errorf("after final disconnect: got %d endpoints, want none", len(got))
+	}
+}
+
+func TestCollector_CleanupAllBusy(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpoints := make([]*domain.Endpoint, MaxTrackedEndpoints+1)
+	for i := range endpoints {
+		endpoints[i] = createTestEndpoint(fmt.Sprintf("http://localhost:%d", 9000+i), "busy")
+		collector.RecordConnection(endpoints[i], 1)
+	}
+	collector.cleanup(time.Now().UnixNano())
+	if got := len(collector.GetConnectionStats()); got != len(endpoints) {
+		t.Fatalf("all busy: got %d endpoints, want %d", got, len(endpoints))
+	}
+
+	collector.RecordConnection(endpoints[0], -1)
+	collector.cleanup(time.Now().UnixNano())
+	got := collector.GetConnectionStats()
+	if _, ok := got[endpoints[0].URLString]; ok || len(got) != MaxTrackedEndpoints {
+		t.Error("capacity cleanup should reclaim only the released endpoint")
 	}
 }
