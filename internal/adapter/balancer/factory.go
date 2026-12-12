@@ -18,14 +18,14 @@ type Factory struct {
 	mu             sync.RWMutex
 }
 
-func NewFactory(statsCollector ports.StatsCollector) *Factory {
+func NewFactory(statsCollector ports.StatsCollector, priorityOptions ...PriorityOption) *Factory {
 	factory := &Factory{
 		creators:       make(map[string]func(ports.StatsCollector) domain.EndpointSelector),
 		statsCollector: statsCollector,
 	}
 
 	factory.Register(DefaultBalancerPriority, func(collector ports.StatsCollector) domain.EndpointSelector {
-		return NewPrioritySelector(collector)
+		return NewPrioritySelector(collector, priorityOptions...)
 	})
 	factory.Register(DefaultBalancerRoundRobin, func(collector ports.StatsCollector) domain.EndpointSelector {
 		return NewRoundRobinSelector(collector)

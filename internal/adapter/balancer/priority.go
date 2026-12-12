@@ -13,13 +13,25 @@ import (
 // PrioritySelector implements priority-based endpoint selection with connection tracking
 type PrioritySelector struct {
 	statsCollector ports.StatsCollector
+	busyThreshold  int64
+}
+
+// PriorityOption configures opt-in priority routing behaviour.
+type PriorityOption func(*PrioritySelector)
+
+// WithPriorityBusyThreshold skips endpoints with this many active connections.
+// Zero preserves strict priority selection.
+func WithPriorityBusyThreshold(threshold int) PriorityOption {
+	return func(p *PrioritySelector) { p.busyThreshold = int64(threshold) }
 }
 
 // NewPrioritySelector creates a new priority-based endpoint selector
-func NewPrioritySelector(statsCollector ports.StatsCollector) *PrioritySelector {
-	return &PrioritySelector{
-		statsCollector: statsCollector,
+func NewPrioritySelector(statsCollector ports.StatsCollector, options ...PriorityOption) *PrioritySelector {
+	p := &PrioritySelector{statsCollector: statsCollector}
+	for _, option := range options {
+		option(p)
 	}
+	return p
 }
 
 // Name returns the name of the selection strategy
@@ -43,6 +55,21 @@ func (p *PrioritySelector) Select(ctx context.Context, endpoints []*domain.Endpo
 
 	if len(routable) == 0 {
 		return nil, errors.New("no routable endpoints available")
+	}
+
+	if p.busyThreshold > 0 {
+		// Keep strict priority among candidates below the busy threshold. If
+		// every endpoint is busy, preserve the usual priority fallback rather
+		// than turn a routing preference into an admission limit.
+		available := routable[:0]
+		for _, endpoint := range routable {
+			if p.statsCollector.GetConnectionCount(endpoint.URLString) < p.busyThreshold {
+				available = append(available, endpoint)
+			}
+		}
+		if len(available) > 0 {
+			routable = available
+		}
 	}
 
 	// Sort by priority (highest first). Unstable on purpose: an endpoint's
