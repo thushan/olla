@@ -5,8 +5,10 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/thushan/olla/internal/adapter/stats"
 	"github.com/thushan/olla/internal/core/domain"
 )
 
@@ -630,4 +632,31 @@ func TestPrioritySelector_BusyThreshold_StickyPinsRemain(t *testing.T) {
 		t.Fatal("new pin did not use idle secondary")
 	}
 	wrapper.DecrementConnections(primary)
+}
+
+func TestPrioritySelector_BusyThreshold_StatsExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		collector := NewTestStatsCollector()
+		selector := NewPrioritySelector(collector, WithPriorityBusyThreshold(1))
+		primary := createPriorityEndpoint("primary", 11434, domain.StatusHealthy, 200)
+		secondary := createPriorityEndpoint("secondary", 11435, domain.StatusHealthy, 100)
+		endpoints := []*domain.Endpoint{primary, secondary}
+
+		// A short stream crosses the expiry of the previous completed request.
+		collector.RecordRequest(primary, stats.StatusSuccess, time.Millisecond, 10)
+		time.Sleep(stats.EndpointTTL - time.Second)
+		selector.IncrementConnections(primary)
+		time.Sleep(2 * time.Second)
+		collector.RecordRequest(secondary, stats.StatusSuccess, time.Millisecond, 10)
+
+		got, err := selector.Select(t.Context(), endpoints)
+		if err != nil || got != secondary {
+			t.Fatalf("during stream after cleanup: got %v, %v, want secondary", got, err)
+		}
+		selector.DecrementConnections(primary)
+		got, err = selector.Select(t.Context(), endpoints)
+		if err != nil || got != primary {
+			t.Fatalf("after stream: got %v, %v, want primary", got, err)
+		}
+	})
 }

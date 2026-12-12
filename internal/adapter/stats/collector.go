@@ -11,7 +11,7 @@ package stats
 
 	NOTE: 	Cleanup values defined are conservative to avoid memory retention over
 		  	long running processes. Most users will have 10-20 endpoints, so we keep
-			the tracked endpoints to a maximum of 50.
+			at most 50 endpoints unless more have live connections.
 
 	GOALS:
 	- Keep it simple and efficient (reduce allocation overhead)
@@ -87,7 +87,10 @@ type Collector struct {
 	lastIPCleanup atomic.Int64 // tracks when the age-eviction scan last ran
 	securityMu    sync.RWMutex
 
-	cleanupMu sync.Mutex
+	// A cleanup must not detach an endpoint between lookup and increment.
+	// Updates can still run in parallel and connection lookups stay lock-free.
+	endpointMu sync.RWMutex
+	cleanupMu  sync.Mutex
 }
 
 type endpointData struct {
@@ -164,6 +167,9 @@ func (c *Collector) RecordRequest(endpoint *domain.Endpoint, status string, late
 }
 
 func (c *Collector) RecordConnection(endpoint *domain.Endpoint, delta int) {
+	c.endpointMu.RLock()
+	defer c.endpointMu.RUnlock()
+
 	now := time.Now().UnixNano()
 	data := c.getOrInitEndpoint(endpoint, now)
 
@@ -377,6 +383,9 @@ func (c *Collector) cleanupOldRateLimitedIPs(now int64) {
 }
 
 func (c *Collector) updateEndpointStats(endpoint *domain.Endpoint, status string, latencyMs, bytes int64, now int64) {
+	c.endpointMu.RLock()
+	defer c.endpointMu.RUnlock()
+
 	data := c.getOrInitEndpoint(endpoint, now)
 
 	data.totalRequests.Inc()
@@ -451,13 +460,16 @@ func (c *Collector) tryCleanup(now int64) {
 }
 
 func (c *Collector) cleanup(now int64) {
+	c.endpointMu.Lock()
+	defer c.endpointMu.Unlock()
+
 	cutoff := now - int64(EndpointTTL)
 	var toRemove []string
 	var count int
 
 	c.endpoints.Range(func(url string, data *endpointData) bool {
 		count++
-		if data.lastUsed.Load() < cutoff {
+		if data.activeConnections.Load() == 0 && data.lastUsed.Load() < cutoff {
 			toRemove = append(toRemove, url)
 		}
 		return true
@@ -467,24 +479,29 @@ func (c *Collector) cleanup(now int64) {
 		c.endpoints.Delete(url)
 	}
 
-	if count-len(toRemove) > MaxTrackedEndpoints {
+	// Only idle endpoints can be evicted. If all are busy the next pass
+	// can reclaim their slots after the requests finish.
+	remaining := count - len(toRemove)
+	if remaining > MaxTrackedEndpoints {
 		type endpointAge struct {
 			url  string
 			time int64
 		}
 		var ages []endpointAge
 		c.endpoints.Range(func(url string, data *endpointData) bool {
-			ages = append(ages, endpointAge{url, data.lastUsed.Load()})
+			if data.activeConnections.Load() == 0 {
+				ages = append(ages, endpointAge{url, data.lastUsed.Load()})
+			}
 			return true
 		})
 		slices.SortFunc(ages, func(a, b endpointAge) int {
 			return cmp.Compare(a.time, b.time)
 		})
-		remove := len(ages) - MaxTrackedEndpoints + 100
-		for i := 0; i < remove && i < len(ages); i++ {
+		remove := min(remaining-MaxTrackedEndpoints, len(ages))
+		for i := range remove {
 			c.endpoints.Delete(ages[i].url)
 		}
-		c.logger.Debug("Cleaned up old endpoint stats", "removed", remove, "remaining", len(ages)-remove)
+		c.logger.Debug("Cleaned up old endpoint stats", "removed", remove, "remaining", remaining-remove)
 	}
 }
 
