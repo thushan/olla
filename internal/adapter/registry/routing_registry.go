@@ -10,6 +10,12 @@ import (
 	"github.com/thushan/olla/internal/logger"
 )
 
+// modelLookupAware is implemented by routing strategies that re-query the
+// registry after refreshing model discovery on a miss.
+type modelLookupAware interface {
+	SetModelLookup(fn func(ctx context.Context, modelName string) ([]string, error))
+}
+
 // RoutingRegistry wraps a base registry with routing strategy support
 type RoutingRegistry struct {
 	domain.ModelRegistry
@@ -53,11 +59,15 @@ func NewRoutingRegistry(base domain.ModelRegistry, routingConfig *config.ModelRo
 		routingStrategy = routing.NewStrictStrategy(logger)
 	}
 
-	return &RoutingRegistry{
+	reg := &RoutingRegistry{
 		ModelRegistry:   base,
 		routingStrategy: routingStrategy,
 		logger:          logger,
 	}
+	if aware, ok := reg.routingStrategy.(modelLookupAware); ok {
+		aware.SetModelLookup(reg.GetEndpointsForModel)
+	}
+	return reg
 }
 
 // GetRoutableEndpointsForModel implements model routing strategy

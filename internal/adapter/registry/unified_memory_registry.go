@@ -104,7 +104,7 @@ func NewUnifiedMemoryModelRegistry(logger logger.StyledLogger, unificationConfig
 		routingStrategy = routing.NewStrictStrategy(logger)
 	}
 
-	return &UnifiedMemoryModelRegistry{
+	reg := &UnifiedMemoryModelRegistry{
 		MemoryModelRegistry: NewMemoryModelRegistry(logger),
 		unifier:             modelUnifier,
 		routingStrategy:     routingStrategy,
@@ -113,6 +113,10 @@ func NewUnifiedMemoryModelRegistry(logger logger.StyledLogger, unificationConfig
 		endpoints:           xsync.NewMap[string, *domain.Endpoint](),
 		modelEndpointSets:   xsync.NewMap[string, *xsync.Map[string, struct{}]](),
 	}
+	if aware, ok := reg.routingStrategy.(modelLookupAware); ok {
+		aware.SetModelLookup(reg.GetEndpointsForModel)
+	}
+	return reg
 }
 
 // RegisterEndpoint stores endpoint information for later use
