@@ -428,3 +428,42 @@ func TestDiscoveryService_HTTPProxyRefreshOnMissEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoveryService_RefreshEndpointsCoversQueuedEndpoints(t *testing.T) {
+	ep1 := newDynamicOllamaServer(t, "ollama-slow", "llama3:8b")
+	ep2 := newDynamicOllamaServer(t, "ollama-fast", "llama3:8b")
+
+	discCfg, regCfg := newTestDiscoveryConfig(
+		[]*dynamicOllamaServer{ep1, ep2},
+		true,
+		true,
+		constants.FallbackBehaviorNone,
+	)
+	discCfg.ModelDiscovery.ConcurrentWorkers = 1
+	discCfg.ModelDiscovery.Timeout = 100 * time.Millisecond
+	regCfg.RoutingStrategy.Options.DiscoveryTimeout = time.Second
+
+	svc := NewDiscoveryService(discCfg, regCfg, nil, discoveryTestLogger(t))
+	ctx := t.Context()
+	require.NoError(t, svc.Start(ctx))
+	cleanupCtx := context.WithoutCancel(ctx)
+	t.Cleanup(func() { _ = svc.Stop(cleanupCtx) })
+
+	// Make the first queued endpoint exhaust its per-endpoint timeout while a
+	// second queued endpoint publishes a newly pulled model immediately.
+	ep1.setTagsDelay(400 * time.Millisecond)
+	ep2.setModels("llama3:8b", "qwen3:0.6b")
+
+	reg, err := svc.GetRegistry()
+	require.NoError(t, err)
+	healthy, err := svc.GetHealthyEndpoints(ctx)
+	require.NoError(t, err)
+	require.Len(t, healthy, 2)
+
+	routable, decision, err := reg.GetRoutableEndpointsForModel(ctx, "qwen3:0.6b", healthy)
+	require.NoError(t, err)
+	require.Len(t, routable, 1)
+	assert.Equal(t, ep2.server.URL, routable[0].URLString)
+	require.NotNil(t, decision)
+	assert.Equal(t, ports.RoutingActionRouted, decision.Action)
+}

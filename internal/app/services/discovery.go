@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -341,15 +342,48 @@ func (s *DiscoveryService) RefreshEndpoints(ctx context.Context) error {
 }
 
 func (s *DiscoveryService) refreshTimeout(ctx context.Context) time.Duration {
+	perEndpoint := discovery.DefaultTimeout
 	if s.config != nil && s.config.ModelDiscovery.Timeout > 0 {
-		return s.config.ModelDiscovery.Timeout
-	}
-	if deadline, ok := ctx.Deadline(); ok {
+		perEndpoint = s.config.ModelDiscovery.Timeout
+	} else if deadline, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(deadline); remaining > 0 {
 			return remaining
 		}
 	}
-	return discovery.DefaultTimeout
+
+	// Each endpoint's fetchModelsWithRetry call already bounds all attempts and
+	// backoffs to perEndpoint. Scale the overall pass budget by the number of
+	// concurrent worker waves so slow endpoints in earlier waves cannot expire
+	// the pass before queued endpoints are reached.
+	waves := s.refreshWaveCount(ctx)
+	if waves <= 1 {
+		return perEndpoint
+	}
+	if perEndpoint > math.MaxInt64/time.Duration(waves) {
+		return math.MaxInt64
+	}
+	return perEndpoint * time.Duration(waves)
+}
+
+func (s *DiscoveryService) refreshWaveCount(ctx context.Context) int {
+	endpointCount := 0
+	if s.endpointRepo != nil {
+		if healthy, err := s.endpointRepo.GetHealthy(ctx); err == nil {
+			endpointCount = len(healthy)
+		}
+	}
+	if endpointCount == 0 && s.config != nil {
+		endpointCount = len(s.config.Static.Endpoints)
+	}
+	if endpointCount <= 1 {
+		return 1
+	}
+
+	workers := 1
+	if s.config != nil && s.config.ModelDiscovery.ConcurrentWorkers > 0 {
+		workers = s.config.ModelDiscovery.ConcurrentWorkers
+	}
+	return (endpointCount + workers - 1) / workers
 }
 
 // SetStatsService sets the stats service dependency

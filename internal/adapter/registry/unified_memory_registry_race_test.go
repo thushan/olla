@@ -283,3 +283,22 @@ func TestUnifiedRegistry_MergedListingIsStableAcrossRefreshOrder(t *testing.T) {
 		require.Equal(t, wantLead, m.Aliases[0].Name)
 	}
 }
+
+func TestUnifiedRegistry_WaitForUnificationConcurrentRegister(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := NewUnifiedMemoryModelRegistry(createTestLogger(), nil, nil, nil)
+	epA := raceEndpoint("a", "http://a:11434")
+	modelsA := []*domain.ModelInfo{raceModel("llama3:8b", "sha-1")}
+
+	// Hammer concurrent registrations (simulating periodic discovery) while an
+	// on-demand refresh repeatedly waits on the unification barrier.
+	writeWhileReading(func() {
+		r.WaitForUnification()
+	}, func() {
+		for range 500 {
+			require.NoError(t, r.RegisterModelsWithEndpoint(ctx, epA, modelsA))
+		}
+	})
+	r.WaitForUnification()
+}
