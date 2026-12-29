@@ -25,8 +25,10 @@ type UnifiedMemoryModelRegistry struct {
 	globalUnified     *xsync.Map[string, *domain.UnifiedModel]         // UnifiedID -> UnifiedModel (merged across endpoints)
 	endpoints         *xsync.Map[string, *domain.Endpoint]             // URL -> Endpoint mapping
 	modelEndpointSets *xsync.Map[string, *xsync.Map[string, struct{}]] // ModelID -> Set of endpoint URLs (cached for fast lookup)
+	unifyTasks        map[uint64]chan struct{}                         // tracks in-flight unifyModelsAsync goroutines
+	unifySeq          uint64
 	unificationMutex  sync.Mutex
-	unifyWG           sync.WaitGroup // tracks in-flight unifyModelsAsync goroutines
+	unifyMu           sync.Mutex
 }
 
 // createUnifier runs a factory call and, if it fails, logs and builds the caller's fallback
@@ -104,7 +106,7 @@ func NewUnifiedMemoryModelRegistry(logger logger.StyledLogger, unificationConfig
 		routingStrategy = routing.NewStrictStrategy(logger)
 	}
 
-	return &UnifiedMemoryModelRegistry{
+	reg := &UnifiedMemoryModelRegistry{
 		MemoryModelRegistry: NewMemoryModelRegistry(logger),
 		unifier:             modelUnifier,
 		routingStrategy:     routingStrategy,
@@ -113,6 +115,10 @@ func NewUnifiedMemoryModelRegistry(logger logger.StyledLogger, unificationConfig
 		endpoints:           xsync.NewMap[string, *domain.Endpoint](),
 		modelEndpointSets:   xsync.NewMap[string, *xsync.Map[string, struct{}]](),
 	}
+	if aware, ok := reg.routingStrategy.(modelLookupAware); ok {
+		aware.SetModelLookup(reg.GetEndpointsForModel)
+	}
+	return reg
 }
 
 // RegisterEndpoint stores endpoint information for later use
@@ -147,19 +153,46 @@ func (r *UnifiedMemoryModelRegistry) RegisterModels(ctx context.Context, endpoin
 		}
 	}
 
-	// Then unify them
-	r.unifyWG.Go(func() {
+	// Then unify them. Track each async unification with its own completion
+	// channel so concurrent RegisterModels calls (e.g. periodic discovery) can
+	// safely overlap with WaitForUnification without WaitGroup reuse panics.
+	done := make(chan struct{})
+	r.unifyMu.Lock()
+	r.unifySeq++
+	taskID := r.unifySeq
+	if r.unifyTasks == nil {
+		r.unifyTasks = make(map[uint64]chan struct{})
+	}
+	r.unifyTasks[taskID] = done
+	r.unifyMu.Unlock()
+
+	go func() {
+		defer func() {
+			r.unifyMu.Lock()
+			delete(r.unifyTasks, taskID)
+			r.unifyMu.Unlock()
+			close(done)
+		}()
 		r.unifyModelsAsync(ctx, endpointURL, models)
-	})
+	}()
 
 	return nil
 }
 
 // WaitForUnification blocks until every unification started by a prior
 // RegisterModels call has been published to the unified view. Callers that need
-// read-your-writes (tests, shutdown) use it instead of polling.
+// read-your-writes (tests, shutdown, on-demand refresh) use it instead of polling.
 func (r *UnifiedMemoryModelRegistry) WaitForUnification() {
-	r.unifyWG.Wait()
+	r.unifyMu.Lock()
+	pending := make([]chan struct{}, 0, len(r.unifyTasks))
+	for _, ch := range r.unifyTasks {
+		pending = append(pending, ch)
+	}
+	r.unifyMu.Unlock()
+
+	for _, ch := range pending {
+		<-ch
+	}
 }
 
 // unifyModelsAsync performs model unification in the background

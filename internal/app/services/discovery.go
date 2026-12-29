@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/thushan/olla/internal/adapter/discovery"
 	"github.com/thushan/olla/internal/adapter/factory"
@@ -38,7 +42,16 @@ type DiscoveryService struct {
 	// session entries for dead backends are evicted promptly rather than waiting for TTL.
 	// Stored atomically because SetPurgeDeadEndpointsFn is called from the main goroutine
 	// while the health-check goroutine may concurrently invoke the callback.
-	purgeDeadFn atomic.Pointer[func([]*domain.Endpoint)]
+	purgeDeadFn  atomic.Pointer[func([]*domain.Endpoint)]
+	stopCh       chan struct{}
+	refreshGroup singleflight.Group
+	stopOnce     sync.Once
+}
+
+// unificationWaiter is implemented by registries that unify newly registered
+// models asynchronously and expose a barrier for read-your-writes callers.
+type unificationWaiter interface {
+	WaitForUnification()
 }
 
 // NewDiscoveryService creates a new discovery service
@@ -53,6 +66,7 @@ func NewDiscoveryService(
 		registryConfig: registryConfig,
 		statsCollector: statsCollector,
 		logger:         logger,
+		stopCh:         make(chan struct{}),
 	}
 }
 
@@ -79,6 +93,9 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 		s.registry = registry.NewMemoryModelRegistry(s.logger)
 	} else {
 		registryConfig := registry.RegistryConfig{
+			// Discovery must be wired into the registry so the discovery routing
+			// strategy can refresh models on a miss instead of dereferencing nil.
+			Discovery:       s,
 			Type:            s.registryConfig.Type,
 			EnableUnifier:   s.registryConfig.EnableUnifier,
 			UnificationConf: &s.registryConfig.Unification,
@@ -205,6 +222,11 @@ func (s *DiscoveryService) Stop(ctx context.Context) error {
 		s.logger.ResetLine()
 		s.logger.InfoWithStatus("Stopping discovery service", "OK")
 	}()
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
+	}
 	if s.healthChecker != nil {
 		if err := s.healthChecker.StopChecking(ctx); err != nil {
 			s.logger.Warn("  Failed to stop health checker", "error", err)
@@ -272,11 +294,96 @@ func (s *DiscoveryService) GetEndpoints(ctx context.Context) ([]*domain.Endpoint
 	return s.endpointRepo.GetAll(ctx)
 }
 
-// RefreshEndpoints implements ports.DiscoveryService
+// RefreshEndpoints implements ports.DiscoveryService by triggering an on-demand
+// model discovery pass across healthy endpoints. Concurrent misses coalesce through
+// singleflight so a burst of requests for an unknown model does not stampede backends.
 func (s *DiscoveryService) RefreshEndpoints(ctx context.Context) error {
-	// For static discovery, endpoints don't change, so this is a no-op
-	// In a dynamic discovery implementation, this would refresh from the discovery source
-	return nil
+	if s.modelDiscovery == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	timeout := s.refreshTimeout(ctx)
+	stopCh := s.stopCh
+
+	ch := s.refreshGroup.DoChan("models", func() (any, error) {
+		runCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		if stopCh != nil {
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				select {
+				case <-stopCh:
+					cancel()
+				case <-done:
+				}
+			}()
+		}
+
+		err := s.modelDiscovery.DiscoverAll(runCtx)
+		// Wait for asynchronous model unification to publish newly discovered
+		// models before callers immediately re-query the registry.
+		if waiter, ok := s.registry.(unificationWaiter); ok {
+			waiter.WaitForUnification()
+		}
+		return nil, err
+	})
+
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *DiscoveryService) refreshTimeout(ctx context.Context) time.Duration {
+	perEndpoint := discovery.DefaultTimeout
+	if s.config != nil && s.config.ModelDiscovery.Timeout > 0 {
+		perEndpoint = s.config.ModelDiscovery.Timeout
+	} else if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 {
+			return remaining
+		}
+	}
+
+	// Each endpoint's fetchModelsWithRetry call already bounds all attempts and
+	// backoffs to perEndpoint. Scale the overall pass budget by the number of
+	// concurrent worker waves so slow endpoints in earlier waves cannot expire
+	// the pass before queued endpoints are reached.
+	waves := s.refreshWaveCount(ctx)
+	if waves <= 1 {
+		return perEndpoint
+	}
+	if perEndpoint > math.MaxInt64/time.Duration(waves) {
+		return math.MaxInt64
+	}
+	return perEndpoint * time.Duration(waves)
+}
+
+func (s *DiscoveryService) refreshWaveCount(ctx context.Context) int {
+	endpointCount := 0
+	if s.endpointRepo != nil {
+		if healthy, err := s.endpointRepo.GetHealthy(ctx); err == nil {
+			endpointCount = len(healthy)
+		}
+	}
+	if endpointCount == 0 && s.config != nil {
+		endpointCount = len(s.config.Static.Endpoints)
+	}
+	if endpointCount <= 1 {
+		return 1
+	}
+
+	workers := 1
+	if s.config != nil && s.config.ModelDiscovery.ConcurrentWorkers > 0 {
+		workers = s.config.ModelDiscovery.ConcurrentWorkers
+	}
+	return (endpointCount + workers - 1) / workers
 }
 
 // SetStatsService sets the stats service dependency
