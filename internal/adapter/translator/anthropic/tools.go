@@ -27,6 +27,7 @@ func (t *Translator) convertTools(anthropicTools []AnthropicTool) []map[string]a
 // Handles both string and object forms with semantic mapping:
 // - "auto" -> "auto" (let model decide)
 // - "any" -> "required" (force tool use)
+// - "none" -> "none" (forbid tool use)
 // - {"type": "tool", "name": "X"} -> {"type": "function", "function": {"name": "X"}}
 func (t *Translator) convertToolChoice(toolChoice any) (any, error) {
 	// Handle string form
@@ -56,6 +57,8 @@ func (t *Translator) convertToolChoice(toolChoice any) (any, error) {
 		case toolChoiceAny:
 			// Semantic mapping: Anthropic "any" -> OpenAI "required"
 			return openAIToolChoiceRequired, nil
+		case toolChoiceNone:
+			return openAIToolChoiceNone, nil
 		case toolChoiceTool:
 			// Force specific tool selection
 			toolName, ok := choiceMap["name"].(string)
