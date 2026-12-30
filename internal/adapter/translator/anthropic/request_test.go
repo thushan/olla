@@ -250,6 +250,12 @@ func TestConvertToolChoice(t *testing.T) {
 			description:     "object form with any",
 		},
 		{
+			name:            "object_none",
+			anthropicChoice: map[string]any{"type": "none"},
+			expectedChoice:  "none",
+			description:     "object form with none",
+		},
+		{
 			name: "object_tool",
 			anthropicChoice: map[string]any{
 				"type": "tool",
@@ -925,6 +931,48 @@ func TestTransformRequest_ToolChoiceObjectForm(t *testing.T) {
 	function, ok := toolChoice["function"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "get_weather", function["name"])
+}
+
+func TestTransformRequest_ToolChoiceObjectNone(t *testing.T) {
+	translator := mustNewTranslator(createTestLogger(), createTestConfig())
+
+	anthropicReq := AnthropicRequest{
+		Model:     "claude-3-5-sonnet-20241022",
+		MaxTokens: 1024,
+		Messages: []AnthropicMessage{
+			{
+				Role:    "user",
+				Content: "What's the weather?",
+			},
+		},
+		Tools: []AnthropicTool{
+			{
+				Name:        "get_weather",
+				Description: "Get weather",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
+				},
+			},
+		},
+		ToolChoice: map[string]any{"type": "none"},
+	}
+
+	body, err := json.Marshal(anthropicReq)
+	require.NoError(t, err)
+
+	req := &http.Request{
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+
+	result, err := translator.TransformRequest(t.Context(), req)
+	require.NoError(t, err)
+
+	// tools are still forwarded, but the model must not be allowed to call them
+	tools, ok := result.OpenAIRequest["tools"].([]map[string]any)
+	require.True(t, ok)
+	require.Len(t, tools, 1)
+	assert.Equal(t, "none", result.OpenAIRequest["tool_choice"])
 }
 
 func TestTransformRequest_MixedTextAndToolResults(t *testing.T) {
