@@ -72,7 +72,8 @@ discovery:
 
 ### Round Robin
 
-Distributes requests evenly across all healthy endpoints in sequence.
+Distributes requests evenly across eligible endpoints in URL order while the set
+of endpoints stays the same.
 
 **How it works:**
 
