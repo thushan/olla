@@ -1,8 +1,10 @@
 package balancer
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 
 	"github.com/thushan/olla/internal/core/domain"
@@ -40,6 +42,11 @@ func (r *RoundRobinSelector) Select(ctx context.Context, endpoints []*domain.End
 	if len(routable) == 0 {
 		return nil, errors.New("no routable endpoints available")
 	}
+
+	// Discovery may return the same endpoints in a different order on each request.
+	slices.SortFunc(routable, func(a, b *domain.Endpoint) int {
+		return cmp.Compare(a.URLString, b.URLString)
+	})
 
 	current := atomic.AddUint64(&r.counter, 1) - 1 // Subtract 1 to start from 0
 	index := current % uint64(len(routable))

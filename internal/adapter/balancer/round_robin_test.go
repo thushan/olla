@@ -3,6 +3,7 @@ package balancer
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -106,6 +107,34 @@ func TestRoundRobinSelector_Select_RoundRobinDistribution(t *testing.T) {
 		}
 		if endpoint.Name != expected {
 			t.Errorf("Selection %d: expected %s, got %s", i, expected, endpoint.Name)
+		}
+	}
+}
+
+func TestRoundRobinSelector_Select_VaryingEndpointOrder(t *testing.T) {
+	selector := NewRoundRobinSelector(NewTestStatsCollector())
+	first := createRoundRobinEndpoint("first", 11434, domain.StatusHealthy)
+	second := createRoundRobinEndpoint("second", 11435, domain.StatusHealthy)
+	third := createRoundRobinEndpoint("third", 11436, domain.StatusHealthy)
+	orders := [][]*domain.Endpoint{
+		{first, second, third},
+		{third, first, second},
+		{second, third, first},
+	}
+	want := []*domain.Endpoint{first, second, third, first, second, third}
+
+	for i, expected := range want {
+		endpoints := orders[i%len(orders)]
+		original := slices.Clone(endpoints)
+		got, err := selector.Select(t.Context(), endpoints)
+		if err != nil {
+			t.Fatalf("Selection %d failed: %v", i, err)
+		}
+		if got != expected {
+			t.Errorf("Selection %d: expected %s, got %s", i, expected.Name, got.Name)
+		}
+		if !slices.Equal(endpoints, original) {
+			t.Fatalf("Selection %d reordered the caller's endpoint list", i)
 		}
 	}
 }
