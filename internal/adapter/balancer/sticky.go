@@ -165,13 +165,18 @@ func (s *StickySessionWrapper) PurgeDeadEndpoints(routable []*domain.Endpoint) {
 // Returns ("", "") when no source produces a usable key.
 // Exported so handlers can compute the key before invoking the balancer.
 func ComputeStickyKey(r *http.Request, modelName string, cfg config.StickySessionConfig, body []byte) (key, source string) {
+	return ComputeStickyKeyWithBody(r, modelName, cfg, func() []byte { return body })
+}
+
+// ComputeStickyKeyWithBody only reads the body if the cascade reaches prefix_hash.
+func ComputeStickyKeyWithBody(r *http.Request, modelName string, cfg config.StickySessionConfig, readBody func() []byte) (key, source string) {
 	for _, src := range cfg.KeySources {
 		var k, s string
 		switch src {
 		case "session_header":
 			k, s = stickyKeyFromSessionHeader(r, modelName)
 		case "prefix_hash":
-			k, s = stickyKeyFromPrefixHash(body, modelName, cfg.PrefixHashBytes)
+			k, s = stickyKeyFromPrefixHash(readBody(), modelName, cfg.PrefixHashBytes)
 		case "auth_header":
 			k, s = stickyKeyFromAuthHeader(r, modelName)
 		case "ip":
@@ -197,27 +202,36 @@ func stickyKeyFromSessionHeader(r *http.Request, modelName string) (string, stri
 	return uint64ToHex(h.Sum64()) + ":" + modelName, "session_header"
 }
 
-// stickyKeyFromPrefixHash hashes the first prefixBytes bytes of the messages
-// JSON array so requests with identical conversation prefixes are routed together.
-// Falls back to the legacy completions "prompt" field so non-chat endpoints
-// (e.g. /v1/completions, llamaswap-style passthroughs) also produce a key.
+// Inspect enough of the envelope to find the first user message without
+// buffering an entire conversation or a large attachment.
+const StickyInspectionBytes = 64 << 10
+
 func stickyKeyFromPrefixHash(body []byte, modelName string, prefixBytes int) (string, string) {
-	if len(body) == 0 {
-		return "", ""
+	if prefixBytes <= 0 {
+		prefixBytes = 512
 	}
-	raw := gjson.GetBytes(body, "messages").Raw
+	body = body[:min(len(body), max(StickyInspectionBytes, prefixBytes))]
+	messages := gjson.GetBytes(body, "messages")
+	raw := messages.Raw
 	if raw == "" || raw == "[]" || raw == "null" {
 		raw = gjson.GetBytes(body, "prompt").Raw
 	}
 	if raw == "" {
 		return "", ""
 	}
-	limit := prefixBytes
-	if limit <= 0 || limit > len(raw) {
-		limit = len(raw)
-	}
+
 	h := fnv.New64a()
-	h.Write([]byte(raw[:limit]))
+	// A shared system prompt can fill the prefix. Include the first user
+	// message separately and stop there so appending turns keeps the key.
+	user := messages.Get(`#(role=="user")`)
+	offset := user.Index - messages.Index
+	if user.Exists() && offset >= 0 && offset <= len(raw) && gjson.Valid(user.Raw) {
+		opening := raw[:offset]
+		h.Write([]byte(opening[:min(prefixBytes, len(opening))]))
+		h.Write([]byte(user.Raw[:min(prefixBytes, len(user.Raw))]))
+	} else {
+		h.Write([]byte(raw[:min(prefixBytes, len(raw))]))
+	}
 	return strings.ReplaceAll(modelName, ":", "_") + ":" + uint64ToHex(h.Sum64()), "prefix_hash"
 }
 

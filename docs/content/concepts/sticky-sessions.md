@@ -59,11 +59,13 @@ The `key_sources` list is evaluated in order; the first source that produces a n
 | Source | How the key is derived | When to prefer it | Caveats |
 |---|---|---|---|
 | `session_header` | 64-bit FNV-1a hash of the `X-Olla-Session-ID` request header | Explicit client opt-in; most reliable | Client must send the header consistently |
-| `prefix_hash` | 64-bit FNV-1a hash of the first `prefix_hash_bytes` bytes of the `messages` JSON field | No client changes needed; best cache locality | Two conversations with identical opening messages share a session |
+| `prefix_hash` | 64-bit FNV-1a hash of the opening context and first user message, each capped at `prefix_hash_bytes` bytes | No client changes needed; best cache locality | Two conversations with identical opening messages share a session |
 | `auth_header` | 64-bit FNV-1a hash of the `Authorization` header value | Per-user affinity without client changes | Breaks if the token rotates mid-conversation; unreliable with shared tokens |
 | `ip` | Client IP address (extracted via `net.SplitHostPort`) | Simple deployments with no NAT | Unreliable behind NAT, load balancers, or Docker networking |
 
 All header and token values are hashed before storage; plaintext secrets are never written to the session store.
+
+For chat requests, Olla looks for the first complete user message in the first 64 KiB of the request (or `prefix_hash_bytes` if larger). Later turns do not contribute to the key. If the first user message falls outside this window, Olla hashes the original messages prefix. For long prompts or attachments, use `X-Olla-Session-ID` to distinguish conversations.
 
 The default configuration enables `session_header`, `prefix_hash`, and `auth_header` (in that order) and comments out `ip` because it is unreliable behind typical container networking. Adjust the list to suit your deployment.
 
@@ -145,11 +147,11 @@ proxy:
 
     key_sources:                # ordered cascade, first match wins
       - "session_header"        # X-Olla-Session-ID header (explicit client opt-in)
-      - "prefix_hash"           # hash of first N bytes of messages JSON
+      - "prefix_hash"           # hash of opening context and first user message
       - "auth_header"           # hash of Authorization header (per-user affinity)
       # - "ip"                  # client IP, opt-in; unreliable behind NAT/Docker
 
-    prefix_hash_bytes: 512      # bytes of the messages field to hash for prefix_hash source;
+    prefix_hash_bytes: 512      # bytes per prefix for the prefix_hash source;
                                 # larger values reduce false collisions at a small CPU cost
 ```
 

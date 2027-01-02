@@ -295,7 +295,7 @@ KV-cache affinity routing for multi-turn LLM conversations. See [Sticky Sessions
 | `sticky_sessions.idle_ttl_seconds` | int | `600` | Sliding TTL in seconds; 0 = no TTL expiry |
 | `sticky_sessions.max_sessions` | uint64 | `10000` | LRU capacity; oldest entry evicted when full |
 | `sticky_sessions.key_sources` | []string | `["session_header","prefix_hash","auth_header"]` | Ordered key source cascade; first match wins |
-| `sticky_sessions.prefix_hash_bytes` | int | `512` | Bytes of the messages field to hash for `prefix_hash` |
+| `sticky_sessions.prefix_hash_bytes` | int | `512` | Bytes per prefix for the opening context and first user message |
 
 **Environment Variable**: `OLLA_PROXY_STICKY_SESSIONS_ENABLED` (only `enabled` is exposed as an env var)
 

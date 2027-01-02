@@ -240,7 +240,7 @@ type StickySessionConfig struct {
 	KeySources     []string `yaml:"key_sources"`
 	MaxSessions    uint64   `yaml:"max_sessions"`
 	IdleTTLSeconds int      `yaml:"idle_ttl_seconds"`
-	// PrefixHashBytes is how many leading bytes of the messages field to hash.
+	// PrefixHashBytes is bytes per prefix.
 	// Larger values increase hash uniqueness at the cost of slightly more CPU per request.
 	PrefixHashBytes int  `yaml:"prefix_hash_bytes"`
 	Enabled         bool `yaml:"enabled"`
