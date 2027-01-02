@@ -327,44 +327,36 @@ func (pr *proxyRequest) captureStickyOutcome(ctx context.Context, r *http.Reques
 	pr.sessionID = r.Header.Get(constants.HeaderXOllaSessionID)
 }
 
-// injectStickyKey computes the affinity key for this request and injects it into the context.
-// It reads up to prefix_hash_bytes of the request body (for prefix hashing) then restores the
-// body so downstream handlers see it intact. The StickyOutcome pointer lets the wrapper report
-// its hit/miss/repin decision back to the handler without an extra context lookup.
+// injectStickyKey restores the inspected bytes before the proxy forwards the request.
 func (a *Application) injectStickyKey(ctx context.Context, r *http.Request, modelName string) (context.Context, *http.Request, *balancer.StickyOutcome) {
 	cfg := a.Config.Proxy.StickySessions
-
-	// Read a small prefix of the body for prefix_hash; restore it afterwards.
-	// We cap at cfg.PrefixHashBytes+1 to handle the case where the body is exactly
-	// that length without allocating an oversized buffer.
-	var bodySnap []byte
-	if r.Body != nil && r.ContentLength != 0 {
-		limit := cfg.PrefixHashBytes
-		if limit <= 0 {
-			limit = 512
+	key, source := balancer.ComputeStickyKeyWithBody(r, modelName, cfg, func() []byte {
+		if r.Body == nil || r.ContentLength == 0 {
+			return nil
 		}
-		snap, readErr := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
-		// Restore any bytes already consumed, even on partial-read error, so the
-		// downstream proxy always sees a complete body.
+		limit := max(balancer.StickyInspectionBytes, cfg.PrefixHashBytes)
+		snap, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)))
 		if len(snap) > 0 {
-			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(snap), r.Body))
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(snap), r.Body), r.Body}
 		}
-		if readErr == nil {
-			bodySnap = snap
+		if err != nil {
+			return nil
 		}
-	}
-
-	return a.injectStickyKeyWithBody(ctx, r, modelName, bodySnap)
+		return snap
+	})
+	return withStickyKey(ctx, r, key, source)
 }
 
-// injectStickyKeyWithBody is the core sticky key injection path when the body has
-// already been buffered by the caller (e.g. the translation handler reads the full
-// body to extract the model name before we reach this point). Passing the bytes in
-// avoids a second read/restore cycle on the same reader.
+// Translation already has a buffered body.
 func (a *Application) injectStickyKeyWithBody(ctx context.Context, r *http.Request, modelName string, body []byte) (context.Context, *http.Request, *balancer.StickyOutcome) {
-	cfg := a.Config.Proxy.StickySessions
-	stickyKey, stickySource := balancer.ComputeStickyKey(r, modelName, cfg, body)
+	key, source := balancer.ComputeStickyKey(r, modelName, a.Config.Proxy.StickySessions, body)
+	return withStickyKey(ctx, r, key, source)
+}
 
+func withStickyKey(ctx context.Context, r *http.Request, stickyKey, stickySource string) (context.Context, *http.Request, *balancer.StickyOutcome) {
 	outcome := &balancer.StickyOutcome{}
 	ctx = context.WithValue(ctx, constants.ContextStickyKeyKey, stickyKey)
 	ctx = context.WithValue(ctx, constants.ContextStickyKeySourceKey, stickySource)
