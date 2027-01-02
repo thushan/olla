@@ -64,6 +64,22 @@ func TestStickyKeyUsesSameOpeningForBufferedAndStreamedBodies(t *testing.T) {
 	assert.Equal(t, original, r.Body)
 }
 
+func TestStickyKeyFindsMessagesAfterLargeBufferedSystemField(t *testing.T) {
+	app := createTestApplication(t)
+	app.Config.Proxy.StickySessions.KeySources = []string{"prefix_hash"}
+	app.Config.Proxy.StickySessions.PrefixHashBytes = 512
+	system := strings.Repeat("x", 70*1024)
+	key := func(question string) string {
+		body := fmt.Sprintf(`{"system":%q,"messages":[{"role":"user","content":%q}]}`, system, question)
+		r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		ctx, _, _ := app.injectStickyKeyWithBody(r.Context(), r, "test", []byte(body))
+		require.Equal(t, "prefix_hash", constants.GetStickyKeySource(ctx))
+		return constants.GetStickyKey(ctx)
+	}
+
+	assert.NotEqual(t, key("first question"), key("second question"))
+}
+
 func TestStickyKeyBoundsInspectionAndClosesBody(t *testing.T) {
 	app := createTestApplication(t)
 	app.Config.Proxy.StickySessions.KeySources = []string{"prefix_hash"}

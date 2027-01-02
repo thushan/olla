@@ -210,7 +210,6 @@ func stickyKeyFromPrefixHash(body []byte, modelName string, prefixBytes int) (st
 	if prefixBytes <= 0 {
 		prefixBytes = 512
 	}
-	body = body[:min(len(body), max(StickyInspectionBytes, prefixBytes))]
 	messages := gjson.GetBytes(body, "messages")
 	raw := messages.Raw
 	if raw == "" || raw == "[]" || raw == "null" {

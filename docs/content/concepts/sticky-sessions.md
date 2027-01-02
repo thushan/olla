@@ -65,7 +65,7 @@ The `key_sources` list is evaluated in order; the first source that produces a n
 
 All header and token values are hashed before storage; plaintext secrets are never written to the session store.
 
-For chat requests, Olla looks for the first complete user message in the first 64 KiB of the request (or `prefix_hash_bytes` if larger). Later turns do not contribute to the key. If the first user message falls outside this window, Olla hashes the original messages prefix. For long prompts or attachments, use `X-Olla-Session-ID` to distinguish conversations.
+For streamed chat requests, Olla looks for the first complete user message in the first 64 KiB of the request (or `prefix_hash_bytes` if larger). Translation can search the entire body it has already buffered. Later turns do not contribute to the key. If Olla cannot find a complete user message, it hashes the original messages prefix when available. For long prompts or attachments, use `X-Olla-Session-ID` to distinguish conversations.
 
 The default configuration enables `session_header`, `prefix_hash`, and `auth_header` (in that order) and comments out `ip` because it is unreliable behind typical container networking. Adjust the list to suit your deployment.
 
